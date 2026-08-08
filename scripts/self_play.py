@@ -20,6 +20,7 @@ def main() -> None:
     parser.add_argument("--tau_start", type=float, default=1.0)
     parser.add_argument("--tau_final", type=float, default=0.05)
     parser.add_argument("--model_path", type=str, default=None)
+    parser.add_argument("--device", type=str, default="auto", help="auto, cpu, cuda, or cuda:<index>")
     parser.add_argument("--out", type=str, default="selfplay.jsonl")
     args = parser.parse_args()
 
@@ -31,6 +32,7 @@ def main() -> None:
         tau_start=args.tau_start,
         tau_final=args.tau_final,
         model_path=args.model_path,
+        device=args.device,
     )
 
     # Create output directory if needed

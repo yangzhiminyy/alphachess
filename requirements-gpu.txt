@@ -1,0 +1,6 @@
+--extra-index-url https://download.pytorch.org/whl/cu126
+
+# CUDA 12.6 is the newest supported runtime family for Pascal GPUs such as
+# the P106-100. CUDA 13 removed Pascal support.
+torch==2.13.0+cu126
+torchvision==0.28.0+cu126

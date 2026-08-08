@@ -96,12 +96,15 @@ class TrainingFailureTests(unittest.TestCase):
 				data_dir=directory,
 				model_path=champion,
 				games_per_batch=1,
+				device="cpu",
 			)
 			with patch("xq.train_loop.self_play_game", side_effect=capture_config):
 				train_loop.train_loop_iteration(config)
 			self.assertEqual(seen[0].engine, "mcts_nn")
 			self.assertEqual(seen[0].model_path, champion)
 			self.assertFalse(seen[0].allow_model_fallback)
+			self.assertEqual(seen[0].device, "cpu")
+			self.assertEqual(train_loop.get_status().active_device, "cpu")
 
 	def test_missing_champion_uses_bootstrap_policy(self):
 		with tempfile.TemporaryDirectory() as directory:

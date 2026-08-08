@@ -516,6 +516,7 @@ class TrainLoopBody(BaseModel):
     arena_games: int = 4
     arena_sims: int = 50
     promotion_threshold: float = 0.55
+    device: str = "auto"
 
 
 @app.post("/api/train/start")
@@ -542,6 +543,7 @@ def start_training(body: TrainLoopBody):
         arena_games=body.arena_games,
         arena_sims=body.arena_sims,
         promotion_threshold=body.promotion_threshold,
+        device=body.device,
     )
     
     def callback(msg: str):
@@ -715,6 +717,7 @@ from pydantic import BaseModel
 
 class SelfPlayBody(BaseModel):
     engine: str = "mcts"  # "mcts" or "mcts_nn"
+    device: str = "auto"
     sims: int = 100
     max_moves: int = 150
     tau_moves: int = 10
@@ -730,6 +733,7 @@ def selfplay(body: SelfPlayBody):
 
     cfg = SelfPlayConfig(
         engine=body.engine,
+        device=body.device,
         sims=body.sims,
         max_moves=body.max_moves,
         tau_moves=body.tau_moves,

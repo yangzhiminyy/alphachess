@@ -403,15 +403,15 @@ python --version
 pip --version
 ```
 
-**Install Dependencies:**
-```bash
-# Core dependencies
-pip install torch torchvision  # PyTorch
-pip install fastapi uvicorn    # API server
-pip install numpy              # Numerical computing
+**Create a virtual environment and install dependencies:**
+```powershell
+python -m venv .venv
 
-# Optional: for GPU support
-pip install torch --index-url https://download.pytorch.org/whl/cu118
+# CPU installation
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# NVIDIA Pascal/P106 installation (use this instead of the CPU command)
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-gpu.txt
 ```
 
 **Quick Start:**
@@ -419,8 +419,8 @@ pip install torch --index-url https://download.pytorch.org/whl/cu118
 1. **Clone or download the project**
 
 2. **Start the API server:**
-```bash
-uvicorn api.server:app --host 127.0.0.1 --port 8000
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
 3. **Access the web interface:**
@@ -452,6 +452,8 @@ bash deploy_to_azure.sh
 - Budget-friendly ($150/month plan included)
 
 ### Usage Examples
+
+> NVIDIA Pascal/P106 GPU setup and verification: [GPU Training Guide](docs/GPU_TRAINING.md).
 
 > The corrected MCTS value convention, generic commands, replay window, and candidate/champion loop are documented in [Core Training Workflow](docs/CORE_TRAINING.md). Start new trusted runs in a fresh data directory because older self-play files were generated before the MCTS perspective fix.
 
@@ -1131,15 +1133,15 @@ python --version
 pip --version
 ```
 
-**安装依赖：**
-```bash
-# 核心依赖
-pip install torch torchvision  # PyTorch
-pip install fastapi uvicorn    # API 服务器
-pip install numpy              # 数值计算
+**创建虚拟环境并安装依赖：**
+```powershell
+python -m venv .venv
 
-# 可选：GPU 支持
-pip install torch --index-url https://download.pytorch.org/whl/cu118
+# CPU 环境
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# NVIDIA Pascal/P106 环境（使用此命令替代上面的 CPU 安装命令）
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-gpu.txt
 ```
 
 **快速开始：**
@@ -1147,8 +1149,8 @@ pip install torch --index-url https://download.pytorch.org/whl/cu118
 1. **克隆或下载项目**
 
 2. **启动 API 服务器：**
-```bash
-uvicorn api.server:app --host 127.0.0.1 --port 8000
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
 3. **访问 Web 界面：**
@@ -1180,6 +1182,8 @@ bash deploy_to_azure.sh
 - 预算友好（包含 $150/月方案）
 
 ### 使用示例
+
+> NVIDIA Pascal/P106 GPU 安装与验证说明：[GPU 训练指南](docs/GPU_TRAINING.md)。
 
 > 修正后的 MCTS 价值约定、通用命令、Replay 窗口及候选/冠军训练循环见 [核心训练流程](docs/CORE_TRAINING.md)。旧自对弈文件生成于 MCTS 视角修复之前，建议使用新的数据目录开始可信训练。
 

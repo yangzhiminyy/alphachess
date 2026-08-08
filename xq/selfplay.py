@@ -59,6 +59,7 @@ class SelfPlayConfig:
 	resign_threshold: Optional[float] = None  # not used in baseline
 	model_path: Optional[str] = None
 	allow_model_fallback: bool = True
+	device: str = "auto"
 	# payload size controls
 	store_planes: bool = True
 	store_pi: bool = True
@@ -98,16 +99,18 @@ def self_play_game(config: SelfPlayConfig) -> Dict:
 	if config.engine == "mcts_nn":
 		try:
 			from .nn import XQNet, state_to_tensor  # type: ignore
+			from .device import resolve_torch_device
 			import torch  # type: ignore
-			model = XQNet()
+			device = resolve_torch_device(config.device)
+			model = XQNet().to(device)
 			if config.model_path:
-				sd = torch.load(config.model_path, map_location="cpu")
+				sd = torch.load(config.model_path, map_location=device)
 				model.load_state_dict(sd)
 			model.eval()
 
 			def _pf(s: GameState):
 				with torch.no_grad():
-					x = state_to_tensor(s).unsqueeze(0)
+					x = state_to_tensor(s).unsqueeze(0).to(device)
 					logits, v = model(x)
 					policy = torch.softmax(logits[0], dim=-1).tolist()
 					return policy, float(v.item())

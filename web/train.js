@@ -18,7 +18,8 @@ function TrainControl(){
 		replay_max_samples: 50000,
 		arena_games: 4,
 		arena_sims: 50,
-		promotion_threshold: 0.55
+		promotion_threshold: 0.55,
+		device: 'auto'
 	});
 
 	async function api(path, opts){
@@ -125,6 +126,14 @@ function TrainControl(){
 							使用神经网络自对弈 (MCTS+NN)
 						</label>
 						<label>
+							计算设备:
+							<select value={config.device} onChange={e=>setConfig({...config, device: e.target.value})} disabled={running}>
+								<option value="auto">自动（优先 CUDA）</option>
+								<option value="cuda">CUDA GPU</option>
+								<option value="cpu">CPU</option>
+							</select>
+						</label>
+						<label>
 							Replay 文件窗口:
 							<input type="number" min={1} value={config.replay_window_files} onChange={e=>setConfig({...config, replay_window_files: parseInt(e.target.value)})} disabled={running} />
 						</label>
@@ -172,6 +181,7 @@ function TrainControl(){
 							<div><strong>Replay 样本数:</strong> {status.replay_samples}</div>
 							<div><strong>最近损失:</strong> {status.last_train_loss.toFixed(4)}</div>
 							<div><strong>当前模型:</strong> <code>{status.current_model}</code></div>
+							<div><strong>计算设备:</strong> <code>{status.active_device || status.requested_device || '-'}</code> {status.device_name || ''}</div>
 							<div><strong>候选模型:</strong> <code>{status.candidate_model || '-'}</code></div>
 							<div><strong>候选得分:</strong> {status.candidate_score == null ? '-' : status.candidate_score.toFixed(3)}</div>
 							<div><strong>最近晋级:</strong> {status.promoted == null ? '-' : (status.promoted ? '是' : '否')}</div>

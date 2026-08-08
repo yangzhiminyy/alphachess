@@ -116,10 +116,12 @@ def main():
 	parser.add_argument("--max_moves", type=int, default=200, help="Max moves per game")
 	parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature")
 	parser.add_argument("--model", type=str, default=None, help="Path to trained model (optional)")
+	parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:<index>")
 	parser.add_argument("--out", default="selfplay_generic.jsonl", help="Output JSONL file")
 	args = parser.parse_args()
 
-	device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+	from xq.device import resolve_torch_device
+	device = resolve_torch_device(args.device)
 	print(f"Using device: {device}")
 	print(f"Game: {args.game}")
 

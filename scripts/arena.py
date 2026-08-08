@@ -304,13 +304,15 @@ def create_policy_func(engine: str, model_path: Optional[str], params: Dict) -> 
         import torch
         from xq.mcts import MCTS
         from xq.policy import legal_move_mask
+        from xq.device import resolve_torch_device
         strict_model = params.get('strict_model', False)
+        device = resolve_torch_device(params.get('device', 'auto'))
         
         # Load model
         if model_path and os.path.exists(model_path):
             try:
                 # Try to load with auto-detection
-                state_dict = torch.load(model_path, map_location='cpu')
+                state_dict = torch.load(model_path, map_location=device)
                 has_bn = any('bn' in k for k in state_dict.keys())
                 
                 if has_bn:
@@ -321,13 +323,14 @@ def create_policy_func(engine: str, model_path: Optional[str], params: Dict) -> 
                     model = XQNet()
                 
                 model.load_state_dict(state_dict)
+                model.to(device)
                 model.eval()
                 
                 from xq.nn import state_to_tensor
                 
                 def nn_policy_fn(s):
                     with torch.no_grad():
-                        x = state_to_tensor(s).unsqueeze(0)
+                        x = state_to_tensor(s).unsqueeze(0).to(device)
                         logits, v = model(x)
                         policy = torch.softmax(logits[0], dim=-1).tolist()
                         return policy, float(v.item())
@@ -395,6 +398,8 @@ def main():
                        help="Number of games to play (half with each color)")
     parser.add_argument("--output", type=str, default=None,
                        help="Output JSON file for results")
+    parser.add_argument("--device", default="auto",
+                       help="Neural engine device: auto, cpu, cuda, or cuda:<index>")
     parser.add_argument("--verbose", action="store_true",
                        help="Print detailed progress")
     
@@ -415,11 +420,13 @@ def main():
     # Prepare parameters
     params_a = {
         'depth': args.depth_a,
-        'sims': args.sims_a
+        'sims': args.sims_a,
+        'device': args.device,
     }
     params_b = {
         'depth': args.depth_b,
-        'sims': args.sims_b
+        'sims': args.sims_b,
+        'device': args.device,
     }
     
     # Run arena

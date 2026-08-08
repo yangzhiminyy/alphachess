@@ -70,9 +70,11 @@ def main():
 	parser.add_argument("--batch_size", type=int, default=32)
 	parser.add_argument("--lr", type=float, default=1e-3)
 	parser.add_argument("--resume", type=str, default=None, help="Resume from checkpoint")
+	parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:<index>")
 	args = parser.parse_args()
 
-	device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+	from xq.device import resolve_torch_device
+	device = resolve_torch_device(args.device)
 	print(f"Using device: {device}")
 	print(f"Training game: {args.game}")
 

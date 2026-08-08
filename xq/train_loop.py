@@ -26,6 +26,7 @@ class TrainLoopConfig:
 	arena_games: int = 4
 	arena_sims: int = 50
 	promotion_threshold: float = 0.55
+	device: str = "auto"
 
 
 @dataclass
@@ -40,6 +41,9 @@ class TrainLoopStatus:
 	replay_samples: int = 0
 	candidate_score: Optional[float] = None
 	promoted: Optional[bool] = None
+	requested_device: str = "auto"
+	active_device: str = ""
+	device_name: str = ""
 	error: str = ""
 	message: str = ""
 	
@@ -55,6 +59,9 @@ class TrainLoopStatus:
 			"replay_samples": self.replay_samples,
 			"candidate_score": self.candidate_score,
 			"promoted": self.promoted,
+			"requested_device": self.requested_device,
+			"active_device": self.active_device,
+			"device_name": self.device_name,
 			"error": self.error,
 			"message": self.message,
 		}
@@ -123,6 +130,10 @@ def _notify(message: str, status_callback: Optional[Callable[[str], None]]) -> N
 
 def _train_loop_iteration_impl(config: TrainLoopConfig, status_callback: Optional[Callable[[str], None]]) -> bool:
 	global _global_status, _stop_requested
+	from .device import describe_torch_device, resolve_torch_device
+
+	device = resolve_torch_device(config.device)
+	_global_status.active_device, _global_status.device_name = describe_torch_device(device)
 	if _stop_requested:
 		_notify("已停止", status_callback)
 		_global_status.running = False
@@ -142,6 +153,7 @@ def _train_loop_iteration_impl(config: TrainLoopConfig, status_callback: Optiona
 		max_moves=config.max_moves,
 		model_path=config.model_path if use_champion else None,
 		allow_model_fallback=False,
+		device=str(device),
 		store_planes=True,
 		store_pi=True,
 	)
@@ -211,7 +223,6 @@ def _train_loop_iteration_impl(config: TrainLoopConfig, status_callback: Optiona
 
 	dataset = XQDataset(records)
 	loader = DataLoader(dataset, batch_size=config.train_batch_size, shuffle=True)
-	device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 	model = XQNet().to(device)
 	if champion_exists:
 		try:
@@ -263,8 +274,8 @@ def _train_loop_iteration_impl(config: TrainLoopConfig, status_callback: Optiona
 			engine_b="mcts_nn",
 			model_a=candidate_path,
 			model_b=config.model_path,
-			params_a={"sims": config.arena_sims, "strict_model": True},
-			params_b={"sims": config.arena_sims, "strict_model": True},
+			params_a={"sims": config.arena_sims, "strict_model": True, "device": str(device)},
+			params_b={"sims": config.arena_sims, "strict_model": True, "device": str(device)},
 			n_games=arena_games,
 			verbose=False,
 		)
@@ -302,7 +313,11 @@ def run_train_loop(config: TrainLoopConfig, status_callback: Optional[Callable[[
 	"""Run the full training loop (blocking). Call in a background thread/task."""
 	global _global_status, _stop_requested
 	_stop_requested = False
-	_global_status = TrainLoopStatus(running=True, current_model=config.model_path)
+	_global_status = TrainLoopStatus(
+		running=True,
+		current_model=config.model_path,
+		requested_device=config.device,
+	)
 	
 	for i in range(config.max_iterations):
 		if not train_loop_iteration(config, status_callback):
