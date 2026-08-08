@@ -9,9 +9,7 @@ Usage:
 """
 
 from .game_interface import GameInterface
-from .network import PolicyValueNet, NetworkConfig, create_xiangqi_net
 from .mcts_generic import GenericMCTS
-from .trainer import Trainer, TrainerConfig, AlphaZeroDataset
 
 __all__ = [
 	"GameInterface",
@@ -23,4 +21,28 @@ __all__ = [
 	"TrainerConfig",
 	"AlphaZeroDataset",
 ]
+
+
+def __getattr__(name):
+	"""Load PyTorch-dependent components only when they are requested.
+
+	This keeps the generic game and MCTS interfaces usable in lightweight
+	environments (and in algorithm tests) without weakening errors for callers
+	that actually request a neural-network component.
+	"""
+	if name in {"PolicyValueNet", "NetworkConfig", "create_xiangqi_net"}:
+		from .network import PolicyValueNet, NetworkConfig, create_xiangqi_net
+		return {
+			"PolicyValueNet": PolicyValueNet,
+			"NetworkConfig": NetworkConfig,
+			"create_xiangqi_net": create_xiangqi_net,
+		}[name]
+	if name in {"Trainer", "TrainerConfig", "AlphaZeroDataset"}:
+		from .trainer import Trainer, TrainerConfig, AlphaZeroDataset
+		return {
+			"Trainer": Trainer,
+			"TrainerConfig": TrainerConfig,
+			"AlphaZeroDataset": AlphaZeroDataset,
+		}[name]
+	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 

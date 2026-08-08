@@ -1,0 +1,1 @@
+"""AlphaChess automated tests."""

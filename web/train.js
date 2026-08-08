@@ -13,7 +13,12 @@ function TrainControl(){
 		max_iterations: 100,
 		model_path: 'models/latest.pt',
 		data_dir: 'data',
-		use_nn: false
+		use_nn: true,
+		replay_window_files: 20,
+		replay_max_samples: 50000,
+		arena_games: 4,
+		arena_sims: 50,
+		promotion_threshold: 0.55
 	});
 
 	async function api(path, opts){
@@ -119,6 +124,26 @@ function TrainControl(){
 							<input type="checkbox" checked={config.use_nn} onChange={e=>setConfig({...config, use_nn: e.target.checked})} disabled={running} />
 							使用神经网络自对弈 (MCTS+NN)
 						</label>
+						<label>
+							Replay 文件窗口:
+							<input type="number" min={1} value={config.replay_window_files} onChange={e=>setConfig({...config, replay_window_files: parseInt(e.target.value)})} disabled={running} />
+						</label>
+						<label>
+							Replay 最大样本数:
+							<input type="number" min={1} value={config.replay_max_samples} onChange={e=>setConfig({...config, replay_max_samples: parseInt(e.target.value)})} disabled={running} />
+						</label>
+						<label>
+							候选评测局数（0=直接晋级）:
+							<input type="number" min={0} value={config.arena_games} onChange={e=>setConfig({...config, arena_games: parseInt(e.target.value)})} disabled={running} />
+						</label>
+						<label>
+							评测每步模拟数:
+							<input type="number" min={1} value={config.arena_sims} onChange={e=>setConfig({...config, arena_sims: parseInt(e.target.value)})} disabled={running} />
+						</label>
+						<label>
+							晋级得分阈值:
+							<input type="number" min={0} max={1} step={0.01} value={config.promotion_threshold} onChange={e=>setConfig({...config, promotion_threshold: parseFloat(e.target.value)})} disabled={running} />
+						</label>
 					</div>
 
 					<div style={{marginTop:16, display:'flex', gap:8}}>
@@ -144,8 +169,13 @@ function TrainControl(){
 							<div><strong>迭代次数:</strong> {status.iteration}</div>
 							<div><strong>总对局数:</strong> {status.games_played}</div>
 							<div><strong>总样本数:</strong> {status.samples_collected}</div>
+							<div><strong>Replay 样本数:</strong> {status.replay_samples}</div>
 							<div><strong>最近损失:</strong> {status.last_train_loss.toFixed(4)}</div>
 							<div><strong>当前模型:</strong> <code>{status.current_model}</code></div>
+							<div><strong>候选模型:</strong> <code>{status.candidate_model || '-'}</code></div>
+							<div><strong>候选得分:</strong> {status.candidate_score == null ? '-' : status.candidate_score.toFixed(3)}</div>
+							<div><strong>最近晋级:</strong> {status.promoted == null ? '-' : (status.promoted ? '是' : '否')}</div>
+							{status.error && <div style={{color:'#dc2626'}}><strong>错误:</strong> {status.error}</div>}
 							<div style={{marginTop:8, padding:8, background:'#f3f4f6', borderRadius:4, fontFamily:'monospace', fontSize:12}}>
 								{status.message || '等待中...'}
 							</div>
@@ -157,9 +187,10 @@ function TrainControl(){
 			<div className="card" style={{marginTop:16}}>
 				<h3>说明</h3>
 				<ul style={{lineHeight:1.8, color:'#6b7280'}}>
-					<li><strong>训练流程：</strong>每次迭代包含：自对弈 → 保存 JSONL（文件名按时间戳）→ 训练模型 → 保存检查点</li>
+					<li><strong>训练流程：</strong>冠军模型自对弈 → Replay 训练候选 → 换边竞技评估 → 达标后晋级</li>
 					<li><strong>JSONL 文件：</strong>保存在 data/ 目录，格式为 sp_YYYYMMDD_HHMMSS.jsonl，便于追溯和重用</li>
-					<li><strong>使用神经网络：</strong>勾选后用当前模型自对弈（需先有初始模型），否则用均匀先验</li>
+					<li><strong>Bootstrap：</strong>没有冠军模型时首轮使用基线 MCTS，首个成功候选自动成为冠军</li>
+					<li><strong>候选保护：</strong>候选未达到晋级阈值时不会覆盖当前冠军；评测局数设为 0 可关闭门控</li>
 					<li><strong>小批量训练：</strong>每批 10 局 × 3 轮训练，快速迭代，随时可停止</li>
 					<li><strong>自动更新：</strong>页面每 2 秒刷新一次状态</li>
 				</ul>

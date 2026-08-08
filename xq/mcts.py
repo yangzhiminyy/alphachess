@@ -64,7 +64,7 @@ class MCTS:
 			# Expansion
 			value = self._expand(state, node, policy_fn)
 			# Backup
-			self._backup(path, value, state.side_to_move)
+			self._backup(path, value)
 		return root
 
 	def _select(self, state: GameState, node: Node) -> Tuple[Move, int]:
@@ -85,6 +85,16 @@ class MCTS:
 		return move, best
 
 	def _expand(self, state: GameState, node: Node, policy_fn: PolicyFn, add_noise: bool = False) -> float:
+		# Values in MCTS are always from the current state's side-to-move POV.
+		# Check terminal positions before the expanded guard so revisiting a
+		# terminal leaf continues to back up the exact result rather than zero.
+		result = state.adjudicate_result()
+		if result is not None:
+			node.is_expanded = True
+			if result == "draw":
+				return 0.0
+			winner = C.RED if result == "red_win" else C.BLACK
+			return 1.0 if state.side_to_move == winner else -1.0
 		if node.is_expanded:
 			# return leaf value (side_to_move POV)
 			return 0.0
@@ -119,9 +129,11 @@ class MCTS:
 		node.is_expanded = True
 		return value
 
-	def _backup(self, path: List[Tuple[Node, Move, int]], value: float, leaf_side_to_move: int) -> None:
-		# value is from leaf state's POV; along path we alternate perspective
-		sign = 1.0
+	def _backup(self, path: List[Tuple[Node, Move, int]], value: float) -> None:
+		# value is from the leaf side-to-move POV. The last edge belongs to the
+		# parent (the opposing player), so negate once before updating it and
+		# continue alternating toward the root.
+		sign = -1.0
 		for node, _move, idx in reversed(path):
 			es = node.edges[idx]
 			es.N += 1

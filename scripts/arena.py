@@ -304,6 +304,7 @@ def create_policy_func(engine: str, model_path: Optional[str], params: Dict) -> 
         import torch
         from xq.mcts import MCTS
         from xq.policy import legal_move_mask
+        strict_model = params.get('strict_model', False)
         
         # Load model
         if model_path and os.path.exists(model_path):
@@ -347,6 +348,8 @@ def create_policy_func(engine: str, model_path: Optional[str], params: Dict) -> 
                     return None
                 return policy
             except Exception as e:
+                if strict_model:
+                    raise RuntimeError(f"Failed to load model {model_path}: {e}") from e
                 print(f"Failed to load model {model_path}: {e}")
                 print("Falling back to random policy")
                 import random
@@ -355,6 +358,8 @@ def create_policy_func(engine: str, model_path: Optional[str], params: Dict) -> 
                     return random.choice(moves) if moves else None
                 return policy
         else:
+            if strict_model:
+                raise FileNotFoundError(f"Model not found: {model_path}")
             print(f"Model not found: {model_path}, using random policy")
             import random
             def policy(state):

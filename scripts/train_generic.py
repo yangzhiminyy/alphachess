@@ -14,7 +14,7 @@ from typing import List, Dict
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
-from torch.utils.data import DataLoader
+import numpy as np
 
 from alphazero import Trainer, TrainerConfig, AlphaZeroDataset, create_xiangqi_net
 from xq.game_adapter import XiangqiGame
@@ -31,6 +31,33 @@ def load_jsonl(path: str) -> List[Dict]:
 			game = json.loads(line)
 			records.extend(game.get('records', []))
 	return records
+
+
+def records_to_samples(records: List[Dict], game: XiangqiGame):
+	"""Convert sparse project JSONL records into Trainer sample tuples."""
+	samples = []
+	expected_shape = game.get_observation_shape()
+	action_size = game.get_action_size()
+	for index, record in enumerate(records):
+		state = np.asarray(record["planes"], dtype=np.float32)
+		if state.shape == (expected_shape[0], expected_shape[1] * expected_shape[2]):
+			state = state.reshape(expected_shape)
+		if state.shape != expected_shape:
+			raise ValueError(
+				f"record {index} has observation shape {state.shape}, expected {expected_shape}"
+			)
+
+		policy = np.zeros(action_size, dtype=np.float32)
+		for action, probability in record.get("pi", {}).items():
+			action_index = int(action)
+			if not 0 <= action_index < action_size:
+				raise ValueError(f"record {index} contains action {action_index} outside policy range")
+			policy[action_index] = float(probability)
+		total = float(policy.sum())
+		if total > 0:
+			policy /= total
+		samples.append((state, policy, float(record["z"])))
+	return samples
 
 
 def main():
@@ -63,16 +90,14 @@ def main():
 		print("No data to train on!")
 		return
 
-	# Create dataset and dataloader
-	dataset = AlphaZeroDataset(records, game)
-	loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
+	samples = records_to_samples(records, game)
 
 	# Create trainer
 	config = TrainerConfig(
-		learning_rate=args.lr,
+		lr=args.lr,
+		batch_size=args.batch_size,
+		epochs=args.epochs,
 		weight_decay=1e-4,
-		policy_loss_weight=1.0,
-		value_loss_weight=1.0
 	)
 	trainer = Trainer(model, config, device=device)
 
@@ -81,31 +106,9 @@ def main():
 		print(f"Resuming from {args.resume}")
 		trainer.load(args.resume)
 
-	# Training loop
 	print(f"Starting training for {args.epochs} epochs...")
-	for epoch in range(args.epochs):
-		model.train()
-		total_loss = 0.0
-		total_p_loss = 0.0
-		total_v_loss = 0.0
-		
-		for batch_idx, (states, pi_targets, z_targets) in enumerate(loader):
-			states = states.to(device)
-			pi_targets = pi_targets.to(device)
-			z_targets = z_targets.to(device)
-
-			loss, p_loss, v_loss = trainer.train_step(states, pi_targets, z_targets)
-			
-			total_loss += loss
-			total_p_loss += p_loss
-			total_v_loss += v_loss
-
-		avg_loss = total_loss / len(loader)
-		avg_p_loss = total_p_loss / len(loader)
-		avg_v_loss = total_v_loss / len(loader)
-		
-		print(f"Epoch {epoch+1}/{args.epochs} - "
-		      f"Loss: {avg_loss:.4f} (Policy: {avg_p_loss:.4f}, Value: {avg_v_loss:.4f})")
+	avg_loss = trainer.train_step(samples)
+	print(f"Average combined loss: {avg_loss:.4f}")
 
 	# Save model
 	os.makedirs(os.path.dirname(args.model_out) or ".", exist_ok=True)

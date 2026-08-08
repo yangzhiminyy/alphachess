@@ -9,18 +9,22 @@ import json
 import os
 import sys
 from datetime import datetime
-from typing import List, Dict
+from typing import Callable, List, Dict, Tuple
 
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import torch
-
-from alphazero import GenericMCTS, create_xiangqi_net
-from xq.game_adapter import XiangqiGame
+from alphazero import GenericMCTS
 
 
-def self_play_game_generic(game_interface, mcts, max_moves: int = 200, temperature: float = 1.0):
+def self_play_game_generic(
+	game_interface,
+	mcts,
+	policy_value_fn: Callable,
+	num_simulations: int = 200,
+	max_moves: int = 200,
+	temperature: float = 1.0,
+):
 	"""
 	Run a single self-play game using the generic framework.
 	Returns a list of (state_tensor, policy, outcome) tuples.
@@ -35,7 +39,15 @@ def self_play_game_generic(game_interface, mcts, max_moves: int = 200, temperatu
 			break
 		
 		# Run MCTS
-		action_probs = mcts.search(state, temperature=temperature)
+		action_probs = mcts.search(
+			state,
+			policy_value_fn,
+			num_simulations=num_simulations,
+			temperature=temperature,
+			add_root_noise=True,
+		)
+		if not action_probs:
+			break
 		
 		# Store state tensor and policy
 		state_tensor = game_interface.state_to_tensor(state)
@@ -56,9 +68,12 @@ def self_play_game_generic(game_interface, mcts, max_moves: int = 200, temperatu
 		move_count += 1
 	
 	# Get final result
-	result = game_interface.get_game_result(state)
-	if result is None:
-		result = 0.0  # Draw if max moves reached
+	terminal_value = game_interface.get_game_result(state)
+	if terminal_value is None or terminal_value == 0:
+		absolute_result = 0
+	else:
+		terminal_player = game_interface.get_current_player(state)
+		absolute_result = terminal_player if terminal_value > 0 else -terminal_player
 	
 	# Create training records
 	records = []
@@ -69,16 +84,16 @@ def self_play_game_generic(game_interface, mcts, max_moves: int = 200, temperatu
 			policy_list[action] = prob
 		
 		# Convert state tensor to planes format
-		planes = item['state'].numpy().tolist()
+		observation = item['state']
+		if hasattr(observation, "detach"):
+			observation = observation.detach().cpu()
+		if hasattr(observation, "numpy") and not hasattr(observation, "tolist"):
+			observation = observation.numpy()
+		planes = observation.tolist() if hasattr(observation, "tolist") else list(observation)
 		
 		# Assign outcome from perspective of the player who made the move
 		player = item['player']
-		if result == 0:
-			z = 0.0  # Draw
-		elif result == player:
-			z = 1.0  # Win
-		else:
-			z = -1.0  # Loss
+		z = float(absolute_result * player)
 		
 		records.append({
 			'planes': planes,
@@ -86,10 +101,13 @@ def self_play_game_generic(game_interface, mcts, max_moves: int = 200, temperatu
 			'z': z
 		})
 	
-	return records, result
+	return records, absolute_result
 
 
 def main():
+	import torch
+	from xq.game_adapter import XiangqiGame
+
 	parser = argparse.ArgumentParser(description="Generic self-play using AlphaZero framework")
 	parser.add_argument("--game", default="xiangqi", choices=["xiangqi"],
 	                    help="Game to play (currently only xiangqi)")
@@ -114,13 +132,15 @@ def main():
 	# Initialize model and MCTS
 	if args.model and os.path.exists(args.model):
 		print(f"Loading model from {args.model}")
+		from alphazero import create_xiangqi_net
 		model = create_xiangqi_net().to(device)
 		model.load_state_dict(torch.load(args.model, map_location=device))
 		model.eval()
 		
 		def policy_fn(state):
 			"""Policy function using the trained model."""
-			state_tensor = game.state_to_tensor(state).unsqueeze(0).to(device)
+			state_np = game.state_to_tensor(state)
+			state_tensor = torch.from_numpy(state_np).float().unsqueeze(0).to(device)
 			with torch.no_grad():
 				logits, value = model(state_tensor)
 			probs = torch.softmax(logits[0], dim=0).cpu().numpy()
@@ -134,7 +154,7 @@ def main():
 			probs = np.ones(action_size) / action_size
 			return probs.tolist(), 0.0
 
-	mcts = GenericMCTS(game, policy_fn, num_simulations=args.sims, c_puct=1.0)
+	mcts = GenericMCTS(game, cpuct=1.0)
 
 	# Create output directory
 	os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
@@ -146,7 +166,8 @@ def main():
 	for game_idx in range(args.games):
 		print(f"Game {game_idx + 1}/{args.games}...", end=" ", flush=True)
 		records, result = self_play_game_generic(
-			game, mcts, 
+			game, mcts, policy_fn,
+			num_simulations=args.sims,
 			max_moves=args.max_moves,
 			temperature=args.temperature
 		)

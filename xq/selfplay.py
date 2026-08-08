@@ -58,6 +58,7 @@ class SelfPlayConfig:
 	tau_final: float = 0.05
 	resign_threshold: Optional[float] = None  # not used in baseline
 	model_path: Optional[str] = None
+	allow_model_fallback: bool = True
 	# payload size controls
 	store_planes: bool = True
 	store_pi: bool = True
@@ -112,7 +113,9 @@ def self_play_game(config: SelfPlayConfig) -> Dict:
 					return policy, float(v.item())
 
 			policy_fn = _pf
-		except Exception:
+		except Exception as exc:
+			if not config.allow_model_fallback:
+				raise RuntimeError(f"failed to load neural self-play model: {exc}") from exc
 			policy_fn = default_policy_fn()
 	else:
 		policy_fn = default_policy_fn()

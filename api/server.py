@@ -510,7 +510,12 @@ class TrainLoopBody(BaseModel):
     max_iterations: int = 100
     model_path: str = "models/latest.pt"
     data_dir: str = "data"
-    use_nn: bool = False
+    use_nn: bool = True
+    replay_window_files: int = 20
+    replay_max_samples: int = 50000
+    arena_games: int = 4
+    arena_sims: int = 50
+    promotion_threshold: float = 0.55
 
 
 @app.post("/api/train/start")
@@ -532,6 +537,11 @@ def start_training(body: TrainLoopBody):
         model_path=body.model_path,
         data_dir=body.data_dir,
         use_nn=body.use_nn,
+        replay_window_files=body.replay_window_files,
+        replay_max_samples=body.replay_max_samples,
+        arena_games=body.arena_games,
+        arena_sims=body.arena_sims,
+        promotion_threshold=body.promotion_threshold,
     )
     
     def callback(msg: str):

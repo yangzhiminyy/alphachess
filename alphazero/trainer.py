@@ -5,6 +5,7 @@ from typing import List, Tuple, Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 
@@ -45,7 +46,6 @@ class Trainer:
 		self.config = config
 		self.device = device
 		self.optimizer = optim.Adam(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
-		self.criterion_policy = nn.CrossEntropyLoss()
 		self.criterion_value = nn.MSELoss()
 	
 	def train_step(self, samples: List[Tuple[Any, List[float], float]]) -> float:
@@ -69,7 +69,8 @@ class Trainer:
 				self.optimizer.zero_grad()
 				logits, v = self.model(state_batch)
 				
-				loss_p = self.criterion_policy(logits, pi_batch)
+				# AlphaZero policies are probability distributions, not class IDs.
+				loss_p = -(pi_batch * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
 				loss_v = self.criterion_value(v, z_batch)
 				loss = loss_p + loss_v
 				

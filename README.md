@@ -453,6 +453,8 @@ bash deploy_to_azure.sh
 
 ### Usage Examples
 
+> The corrected MCTS value convention, generic commands, replay window, and candidate/champion loop are documented in [Core Training Workflow](docs/CORE_TRAINING.md). Start new trusted runs in a fresh data directory because older self-play files were generated before the MCTS perspective fix.
+
 #### Example 1: Self-Play Training
 
 ```bash
@@ -1178,6 +1180,8 @@ bash deploy_to_azure.sh
 - 预算友好（包含 $150/月方案）
 
 ### 使用示例
+
+> 修正后的 MCTS 价值约定、通用命令、Replay 窗口及候选/冠军训练循环见 [核心训练流程](docs/CORE_TRAINING.md)。旧自对弈文件生成于 MCTS 视角修复之前，建议使用新的数据目录开始可信训练。
 
 #### 示例 1：自对弈训练
 
