@@ -16,22 +16,43 @@ except ImportError:
 	_HAS_GENERIC = False
 
 
-def state_to_tensor(state, history_k: int = 1) -> torch.Tensor:
+LEGACY_INPUT_CHANNELS = 15
+V3_INPUT_CHANNELS = 18
+
+
+def state_to_planes_v3(state) -> List[List[float]]:
+	"""Return current-board planes plus repetition and previous-move context."""
+	planes: List[List[float]] = [list(map(float, plane)) for plane in state.to_planes()]
+	occurrences = sum(1 for key in state.history if key == state.zkey)
+	repetition_value = min(max(occurrences - 1, 0), 2) / 2.0
+	planes.append([repetition_value] * C.NUM_SQUARES)
+	last_from = [0.0] * C.NUM_SQUARES
+	last_to = [0.0] * C.NUM_SQUARES
+	if state.undo_stack:
+		last_move = state.undo_stack[-1]
+		last_from[last_move.from_sq] = 1.0
+		last_to[last_move.to_sq] = 1.0
+	planes.extend((last_from, last_to))
+	return planes
+
+
+def observation_planes(state, network_version: str = "legacy") -> List[List[float]]:
+	version = (network_version or "legacy").strip().lower()
+	if version == "v3":
+		return state_to_planes_v3(state)
+	if version != "legacy":
+		raise ValueError(f"unsupported network version: {network_version}")
+	return [list(map(float, plane)) for plane in state.to_planes()]
+
+
+def state_to_tensor(state, history_k: int = 1, network_version: str = "legacy") -> torch.Tensor:
 	"""Convert GameState to input tensor of shape [C,H,W] where H=10, W=9.
 	Currently uses 15 planes (14 pieces + 1 side-to-move). History stacking is stubbed (k=1).
 	"""
-	planes = state.to_planes()  # 15 x 90
-	h = C.RANKS
-	w = C.FILES
-	# reshape to [C, H, W] with row-major ranks
-	ch = len(planes)
-	t = torch.zeros((ch, h, w), dtype=torch.float32)
-	for c in range(ch):
-		for idx, v in enumerate(planes[c]):
-			r = C.rank_of(idx)
-			f = C.file_of(idx)
-			t[c, r, f] = float(v)
-	return t
+	if history_k != 1:
+		raise ValueError("history_k stacking is not supported; use network_version='v3' for history features")
+	planes = observation_planes(state, network_version)
+	return torch.tensor(planes, dtype=torch.float32).reshape(len(planes), C.RANKS, C.FILES)
 
 
 class XQNet(nn.Module):
@@ -69,6 +90,47 @@ class XQNet(nn.Module):
 		v = F.relu(self.v_fc1(v))
 		v = torch.tanh(self.v_fc2(v))
 		return p, v.squeeze(-1)
+
+
+class XQNetV3(nn.Module):
+	"""Compact history-aware Xiangqi network for trusted v3 runs."""
+
+	def __init__(
+		self,
+		in_channels: int = V3_INPUT_CHANNELS,
+		channels: int = 64,
+		num_blocks: int = 3,
+		policy_channels: int = 16,
+		policy_hidden: int = 256,
+	) -> None:
+		super().__init__()
+		self.model_config = {
+			"in_channels": in_channels,
+			"channels": channels,
+			"num_blocks": num_blocks,
+			"policy_channels": policy_channels,
+			"policy_hidden": policy_hidden,
+		}
+		self.stem = nn.Conv2d(in_channels, channels, kernel_size=3, padding=1)
+		self.blocks = nn.ModuleList([ResidualBlock(channels) for _ in range(num_blocks)])
+		self.p_conv = nn.Conv2d(channels, policy_channels, kernel_size=1)
+		self.p_fc1 = nn.Linear(policy_channels * C.RANKS * C.FILES, policy_hidden)
+		self.p_fc2 = nn.Linear(policy_hidden, C.NUM_SQUARES * C.NUM_SQUARES)
+		self.v_conv = nn.Conv2d(channels, 16, kernel_size=1)
+		self.v_fc1 = nn.Linear(16 * C.RANKS * C.FILES, 128)
+		self.v_fc2 = nn.Linear(128, 1)
+
+	def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+		x = F.relu(self.stem(x))
+		for block in self.blocks:
+			x = block(x)
+		policy = F.relu(self.p_conv(x)).reshape(x.size(0), -1)
+		policy = F.relu(self.p_fc1(policy))
+		policy = self.p_fc2(policy)
+		value = F.relu(self.v_conv(x)).reshape(x.size(0), -1)
+		value = F.relu(self.v_fc1(value))
+		value = torch.tanh(self.v_fc2(value))
+		return policy, value.squeeze(-1)
 
 
 class ResidualBlock(nn.Module):

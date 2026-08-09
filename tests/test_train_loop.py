@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 
 import xq.train_loop as train_loop
+from xq.model_io import save_checkpoint
+from xq.nn import XQNetV3
 
 
 def write_replay(path: str, values) -> None:
@@ -30,6 +32,37 @@ class ReplayWindowTests(unittest.TestCase):
 			write_replay(os.path.join(directory, "sp.jsonl"), [1])
 			self.assertEqual(train_loop.load_replay_records(directory, 0, 100), [])
 			self.assertEqual(train_loop.load_replay_records(directory, 10, 0), [])
+
+	def test_v3_replay_rejects_legacy_or_missing_metadata(self):
+		with tempfile.TemporaryDirectory() as directory:
+			write_replay(os.path.join(directory, "legacy.jsonl"), [1])
+			with self.assertRaisesRegex(ValueError, "network version is legacy, expected v3"):
+				train_loop.load_replay_records(
+					directory,
+					max_files=10,
+					max_samples=100,
+					expected_network_version="v3",
+				)
+
+	def test_v3_replay_requires_eighteen_planes(self):
+		with tempfile.TemporaryDirectory() as directory:
+			path = os.path.join(directory, "v3.jsonl")
+			with open(path, "w", encoding="utf-8") as replay_file:
+				replay_file.write(json.dumps({
+					"network_version": "v3",
+					"records": [{"planes": [[0.0] * 90 for _ in range(15)]}],
+				}) + "\n")
+			with self.assertRaisesRegex(ValueError, "expected 18 observation planes"):
+				train_loop.load_replay_records(directory, 10, 100, "v3")
+
+	def test_incomplete_final_line_is_ignored_after_a_crash(self):
+		with tempfile.TemporaryDirectory() as directory:
+			path = os.path.join(directory, "legacy.jsonl")
+			write_replay(path, [1])
+			with open(path, "ab") as replay_file:
+				replay_file.write(b'{"records": [')
+			records = train_loop.load_replay_records(directory, 10, 100)
+			self.assertEqual([record["marker"] for record in records], [1])
 
 
 class PromotionTests(unittest.TestCase):
@@ -75,7 +108,7 @@ class TrainingFailureTests(unittest.TestCase):
 	def test_self_play_failure_stops_iteration_and_sets_error(self):
 		with tempfile.TemporaryDirectory() as directory:
 			config = train_loop.TrainLoopConfig(data_dir=directory, games_per_batch=1)
-			with patch("xq.train_loop.self_play_game", side_effect=RuntimeError("self-play exploded")):
+			with patch("xq.train_loop.iter_self_play_games", side_effect=RuntimeError("self-play exploded")):
 				keep_running = train_loop.train_loop_iteration(config)
 			self.assertFalse(keep_running)
 			self.assertFalse(train_loop.get_status().running)
@@ -84,13 +117,15 @@ class TrainingFailureTests(unittest.TestCase):
 	def test_existing_champion_is_selected_for_neural_self_play(self):
 		with tempfile.TemporaryDirectory() as directory:
 			champion = os.path.join(directory, "latest.pt")
-			with open(champion, "w", encoding="utf-8") as model_file:
-				model_file.write("checkpoint marker")
+			save_checkpoint(champion, XQNetV3(), "v3", generation=2)
 			seen = []
 
-			def capture_config(config):
+			def capture_config(config, n_games, policy_fn=None, workers=1):
 				seen.append(config)
-				return {"records": [], "result": 0, "moves": []}
+				return iter([{
+					"records": [], "result": 0, "result_cause": "move_limit",
+					"moves": [], "network_version": "v3",
+				}])
 
 			config = train_loop.TrainLoopConfig(
 				data_dir=directory,
@@ -98,7 +133,7 @@ class TrainingFailureTests(unittest.TestCase):
 				games_per_batch=1,
 				device="cpu",
 			)
-			with patch("xq.train_loop.self_play_game", side_effect=capture_config):
+			with patch("xq.train_loop.iter_self_play_games", side_effect=capture_config):
 				train_loop.train_loop_iteration(config)
 			self.assertEqual(seen[0].engine, "mcts_nn")
 			self.assertEqual(seen[0].model_path, champion)
@@ -110,16 +145,19 @@ class TrainingFailureTests(unittest.TestCase):
 		with tempfile.TemporaryDirectory() as directory:
 			seen = []
 
-			def capture_config(config):
+			def capture_config(config, n_games, policy_fn=None, workers=1):
 				seen.append(config)
-				return {"records": [], "result": 0, "moves": []}
+				return iter([{
+					"records": [], "result": 0, "result_cause": "move_limit",
+					"moves": [], "network_version": "v3",
+				}])
 
 			config = train_loop.TrainLoopConfig(
 				data_dir=directory,
 				model_path=os.path.join(directory, "missing.pt"),
 				games_per_batch=1,
 			)
-			with patch("xq.train_loop.self_play_game", side_effect=capture_config):
+			with patch("xq.train_loop.iter_self_play_games", side_effect=capture_config):
 				train_loop.train_loop_iteration(config)
 			self.assertEqual(seen[0].engine, "mcts")
 			self.assertIsNone(seen[0].model_path)

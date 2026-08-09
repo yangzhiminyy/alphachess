@@ -17,7 +17,6 @@ from typing import List, Tuple, Dict, Callable, Optional
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from xq import GameState, constants as C
-from xq.policy import legal_move_mask
 
 
 def play_game(
@@ -47,8 +46,9 @@ def play_game(
     move_count = 0
     
     while move_count < max_moves:
-        # 检查游戏是否结束
-        result = state.adjudicate_result()
+        # Generate legal moves once; adjudication can reuse the same list.
+        legal_moves = state.generate_legal_moves()
+        result = state.adjudicate_result(legal_moves)
         if result is not None:
             if result == "red_win":
                 return 1, move_history
@@ -60,8 +60,6 @@ def play_game(
         # 选择策略函数
         policy_func = policy_func_red if state.side_to_move == C.RED else policy_func_black
         
-        # 获取合法走法
-        legal_moves = state.generate_legal_moves()
         if not legal_moves:
             # 无合法走法，判负
             return -1 if state.side_to_move == C.RED else 1, move_history
@@ -266,24 +264,17 @@ def create_policy_func(engine: str, model_path: Optional[str], params: Dict) -> 
     
     elif engine == 'mcts':
         from xq.mcts import MCTS
-        from xq.policy import legal_move_mask
         sims = params.get('sims', 200)
         
-        def simple_policy_fn(s):
-            mask = legal_move_mask(s)
-            legal_count = sum(1 for x in mask if x > 0)
-            p = [0.0] * (C.NUM_SQUARES * C.NUM_SQUARES)
-            if legal_count > 0:
-                w = 1.0 / legal_count
-                for i, v in enumerate(mask):
-                    if v > 0:
-                        p[i] = w
+        def simple_policy_fn(s, legal_actions):
+            p = {int(action): 1.0 for action in legal_actions}
             # Simple material eval
             score = sum(C.MATERIAL_VALUES.get(abs(pc), 0) * (1 if pc > 0 else -1) 
                        for pc in s.board if pc != 0)
             pov = score if s.side_to_move == C.RED else -score
             val = math.tanh(pov / 2000.0)
             return p, float(val)
+        simple_policy_fn.accepts_legal_actions = True
         
         mcts = MCTS()
         
@@ -292,18 +283,13 @@ def create_policy_func(engine: str, model_path: Optional[str], params: Dict) -> 
             probs = mcts.action_probs(root, tau=0.1)  # Low temperature for best move
             if probs:
                 best_idx = max(probs.items(), key=lambda kv: kv[1])[0]
-                from_sq = best_idx // C.NUM_SQUARES
-                to_sq = best_idx % C.NUM_SQUARES
-                for mv in state.generate_legal_moves():
-                    if mv.from_sq == from_sq and mv.to_sq == to_sq:
-                        return mv
+                return root.moves.get(best_idx)
             return None
         return policy
     
     elif engine == 'mcts_nn':
-        import torch
+        from xq.evaluator import NeuralEvaluator
         from xq.mcts import MCTS
-        from xq.policy import legal_move_mask
         from xq.device import resolve_torch_device
         strict_model = params.get('strict_model', False)
         device = resolve_torch_device(params.get('device', 'auto'))
@@ -311,44 +297,19 @@ def create_policy_func(engine: str, model_path: Optional[str], params: Dict) -> 
         # Load model
         if model_path and os.path.exists(model_path):
             try:
-                # Try to load with auto-detection
-                state_dict = torch.load(model_path, map_location=device)
-                has_bn = any('bn' in k for k in state_dict.keys())
-                
-                if has_bn:
-                    from alphazero.network import create_xiangqi_net
-                    model = create_xiangqi_net()
-                else:
-                    from xq.nn import XQNet
-                    model = XQNet()
-                
-                model.load_state_dict(state_dict)
-                model.to(device)
-                model.eval()
-                
-                from xq.nn import state_to_tensor
-                
-                def nn_policy_fn(s):
-                    with torch.no_grad():
-                        x = state_to_tensor(s).unsqueeze(0).to(device)
-                        logits, v = model(x)
-                        policy = torch.softmax(logits[0], dim=-1).tolist()
-                        return policy, float(v.item())
+                evaluator = NeuralEvaluator.from_path(model_path, device)
                 
                 sims = params.get('sims', 200)
                 mcts = MCTS()
                 
                 def policy(state):
-                    root = mcts.run(state, nn_policy_fn, num_simulations=sims)
+                    root = mcts.run(state, evaluator, num_simulations=sims)
                     probs = mcts.action_probs(root, tau=0.1)
                     if probs:
                         best_idx = max(probs.items(), key=lambda kv: kv[1])[0]
-                        from_sq = best_idx // C.NUM_SQUARES
-                        to_sq = best_idx % C.NUM_SQUARES
-                        for mv in state.generate_legal_moves():
-                            if mv.from_sq == from_sq and mv.to_sq == to_sq:
-                                return mv
+                        return root.moves.get(best_idx)
                     return None
+                policy.evaluator = evaluator
                 return policy
             except Exception as e:
                 if strict_model:

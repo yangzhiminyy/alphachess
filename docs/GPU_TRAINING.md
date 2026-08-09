@@ -29,9 +29,11 @@ The CUDA runtime is bundled with the PyTorch wheel; a separate CUDA Toolkit inst
 ## Verify
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/check_cuda.py --model models/latest.pt
+.\.venv\Scripts\python.exe scripts/check_cuda.py --model models/v3/latest.pt
 nvidia-smi
 ```
+
+Omit `--model` before the first v3 champion exists; the check then constructs a fresh v3 network.
 
 Successful output must include:
 
@@ -53,6 +55,27 @@ For unattended GPU runs, select `cuda` rather than `auto` so a broken CUDA envir
 
 The environment variable `ALPHACHESS_DEVICE` is used when a caller does not supply a device value.
 
-## Performance note
+## Batched self-play
 
-Current MCTS performs one network inference at a time. CUDA will be used, but utilization may fluctuate and may remain below full saturation. Batched inference and parallel self-play are separate performance improvements.
+The v3 loop runs multiple CPU-side games and sends their requests to one bounded GPU queue. Start with:
+
+```json
+{
+  "network_version": "v3",
+  "device": "cuda",
+  "selfplay_workers": 8,
+  "inference_batch_size": 8,
+  "inference_wait_ms": 2.0,
+  "model_path": "models/v3/latest.pt",
+  "data_dir": "data/v3"
+}
+```
+
+Measured on the local NVIDIA P106-100 with PyTorch 2.13.0+cu126 (2026-08-09), a synthetic v3 forward pass improved from about 139 positions/s at batch 1 to 4,065 positions/s at batch 8 and 13,514 positions/s at batch 16. An eight-game short self-play smoke run reached a maximum inference batch of 8 and an average batch of 4.68. These are smoke measurements, not expected full-game throughput; legal move generation and MCTS remain CPU work.
+
+Tuning guidance:
+
+- If average batch size stays near 1, raise `selfplay_workers` before raising `inference_batch_size`.
+- If the CPU is saturated or the machine becomes unstable, reduce workers to 4.
+- A larger wait can improve batching but adds latency; keep it around 1–3 ms.
+- GPU utilization will still oscillate because tree search runs between inference requests. Judge batching from `evaluator_metrics.average_batch_size`, not from a single `nvidia-smi` snapshot.

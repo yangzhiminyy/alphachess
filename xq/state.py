@@ -742,28 +742,32 @@ class GameState:
 			return False
 		return len(self.generate_legal_moves()) == 0
 
-	def adjudicate_result(self) -> Optional[str]:
+	def adjudicate_result_with_cause(self, legal_moves: Optional[List[Move]] = None) -> tuple[Optional[str], Optional[str]]:
 		"""Return game result: 'red_win', 'black_win', 'draw', or None if ongoing.
 		- King captured means immediate loss
-		- Checkmate decides winner
-		- Stalemate is draw
+		- A side with no legal move loses in Xiangqi
 		- Threefold repetition is draw
 		"""
 		# Check if a king is missing (captured)
 		red_has_king = any(C.piece_type(p) == C.PT_KING and p > 0 for p in self.board)
 		black_has_king = any(C.piece_type(p) == C.PT_KING and p < 0 for p in self.board)
 		if not red_has_king:
-			return "black_win"
+			return "black_win", "king_capture"
 		if not black_has_king:
-			return "red_win"
-		
-		if self.is_checkmate():
-			return "black_win" if self.side_to_move == C.RED else "red_win"
-		if self.is_stalemate():
-			return "draw"
+			return "red_win", "king_capture"
+
+		moves = self.generate_legal_moves() if legal_moves is None else legal_moves
+		if not moves:
+			winner = "black_win" if self.side_to_move == C.RED else "red_win"
+			cause = "checkmate" if self.is_in_check(self.side_to_move) else "stalemate"
+			return winner, cause
 		if self.threefold_repetition():
-			return "draw"
-		return None
+			return "draw", "repetition"
+		return None, None
+
+	def adjudicate_result(self, legal_moves: Optional[List[Move]] = None) -> Optional[str]:
+		result, _cause = self.adjudicate_result_with_cause(legal_moves)
+		return result
 
 	def to_planes(self) -> List[List[int]]:
 		"""Return 15 planes (14 piece planes + 1 side-to-move plane).

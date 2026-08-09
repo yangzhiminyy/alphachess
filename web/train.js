@@ -7,18 +7,26 @@ function TrainControl(){
 		games_per_batch: 10,
 		sims_per_move: 100,
 		max_moves: 150,
+		tau_moves: 30,
+		tau_start: 1.0,
+		tau_final: 0.25,
+		selfplay_workers: 8,
+		inference_batch_size: 8,
+		inference_wait_ms: 2.0,
 		train_epochs: 3,
-		train_batch_size: 32,
+		train_batch_size: 128,
 		train_lr: 0.001,
 		max_iterations: 100,
-		model_path: 'models/latest.pt',
-		data_dir: 'data',
+		network_version: 'v3',
+		model_path: 'models/v3/latest.pt',
+		data_dir: 'data/v3',
 		use_nn: true,
 		replay_window_files: 20,
 		replay_max_samples: 50000,
 		arena_games: 4,
 		arena_sims: 50,
 		promotion_threshold: 0.55,
+		warmup_generations: 3,
 		device: 'auto'
 	});
 
@@ -98,6 +106,30 @@ function TrainControl(){
 							<input type="number" min={50} max={512} value={config.max_moves} onChange={e=>setConfig({...config, max_moves: parseInt(e.target.value)})} disabled={running} />
 						</label>
 						<label>
+							高温探索步数:
+							<input type="number" min={0} max={512} value={config.tau_moves} onChange={e=>setConfig({...config, tau_moves: parseInt(e.target.value)})} disabled={running} />
+						</label>
+						<label>
+							前期温度:
+							<input type="number" min={0} step={0.05} value={config.tau_start} onChange={e=>setConfig({...config, tau_start: parseFloat(e.target.value)})} disabled={running} />
+						</label>
+						<label>
+							后期温度:
+							<input type="number" min={0} step={0.05} value={config.tau_final} onChange={e=>setConfig({...config, tau_final: parseFloat(e.target.value)})} disabled={running} />
+						</label>
+						<label>
+							并发自对弈数:
+							<input type="number" min={1} max={64} value={config.selfplay_workers} onChange={e=>setConfig({...config, selfplay_workers: parseInt(e.target.value)})} disabled={running} />
+						</label>
+						<label>
+							GPU 推理批量:
+							<input type="number" min={1} max={64} value={config.inference_batch_size} onChange={e=>setConfig({...config, inference_batch_size: parseInt(e.target.value)})} disabled={running} />
+						</label>
+						<label>
+							GPU 聚批等待（毫秒）:
+							<input type="number" min={0} step={0.5} value={config.inference_wait_ms} onChange={e=>setConfig({...config, inference_wait_ms: parseFloat(e.target.value)})} disabled={running} />
+						</label>
+						<label>
 							训练轮数/批: 
 							<input type="number" min={1} max={50} value={config.train_epochs} onChange={e=>setConfig({...config, train_epochs: parseInt(e.target.value)})} disabled={running} />
 						</label>
@@ -112,6 +144,13 @@ function TrainControl(){
 						<label>
 							最大迭代数: 
 							<input type="number" min={1} max={1000} value={config.max_iterations} onChange={e=>setConfig({...config, max_iterations: parseInt(e.target.value)})} disabled={running} />
+						</label>
+						<label>
+							网络/数据版本:
+							<select value={config.network_version} onChange={e=>setConfig({...config, network_version: e.target.value})} disabled={running}>
+								<option value="v3">v3（推荐）</option>
+								<option value="legacy">legacy</option>
+							</select>
 						</label>
 						<label>
 							模型路径: 
@@ -153,6 +192,10 @@ function TrainControl(){
 							晋级得分阈值:
 							<input type="number" min={0} max={1} step={0.01} value={config.promotion_threshold} onChange={e=>setConfig({...config, promotion_threshold: parseFloat(e.target.value)})} disabled={running} />
 						</label>
+						<label>
+							自动晋级预热代数:
+							<input type="number" min={0} value={config.warmup_generations} onChange={e=>setConfig({...config, warmup_generations: parseInt(e.target.value)})} disabled={running} />
+						</label>
 					</div>
 
 					<div style={{marginTop:16, display:'flex', gap:8}}>
@@ -176,9 +219,15 @@ function TrainControl(){
 								</span>
 							</div>
 							<div><strong>迭代次数:</strong> {status.iteration}</div>
+							<div><strong>模型代数:</strong> {status.generation}</div>
+							<div><strong>当前阶段:</strong> {status.phase || '-'}</div>
+							<div><strong>本批进度:</strong> {status.batch_games_completed || 0}/{status.batch_games_total || 0}</div>
 							<div><strong>总对局数:</strong> {status.games_played}</div>
 							<div><strong>总样本数:</strong> {status.samples_collected}</div>
 							<div><strong>Replay 样本数:</strong> {status.replay_samples}</div>
+							<div><strong>自对弈速度:</strong> {(status.positions_per_second || 0).toFixed(2)} positions/s</div>
+							<div><strong>推理平均批量:</strong> {status.evaluator_metrics ? (status.evaluator_metrics.average_batch_size || 0).toFixed(2) : '-'}</div>
+							<div><strong>和棋原因:</strong> <code>{JSON.stringify(status.draw_causes || {})}</code></div>
 							<div><strong>最近损失:</strong> {status.last_train_loss.toFixed(4)}</div>
 							<div><strong>当前模型:</strong> <code>{status.current_model}</code></div>
 							<div><strong>计算设备:</strong> <code>{status.active_device || status.requested_device || '-'}</code> {status.device_name || ''}</div>

@@ -13,12 +13,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 def main() -> int:
 	parser = argparse.ArgumentParser(description="Verify AlphaChess CUDA execution")
 	parser.add_argument("--device", default="cuda", help="Device to verify (default: cuda)")
-	parser.add_argument("--model", default=None, help="Optional legacy XQNet checkpoint")
+	parser.add_argument("--model", default=None, help="Optional wrapped v3 or raw legacy checkpoint")
 	args = parser.parse_args()
 
 	import torch
 	from xq.device import describe_torch_device, resolve_torch_device
-	from xq.nn import XQNet, state_to_tensor
+	from xq.model_io import create_model, load_checkpoint
+	from xq.nn import state_to_tensor
 	from xq.state import GameState
 
 	print(f"torch={torch.__version__}")
@@ -30,15 +31,18 @@ def main() -> int:
 	print(f"active_device={device_id}")
 	print(f"device_name={device_name}")
 
-	model = XQNet().to(device)
+	network_version = "v3"
 	if args.model:
-		state_dict = torch.load(args.model, map_location=device)
-		model.load_state_dict(state_dict)
+		checkpoint = load_checkpoint(args.model, device)
+		model = checkpoint.model
+		network_version = checkpoint.network_version
+	else:
+		model = create_model(network_version).to(device)
 	model.eval()
 	state = GameState()
 	state.setup_starting_position()
-	observation = state_to_tensor(state).unsqueeze(0).to(device)
-	with torch.no_grad():
+	observation = state_to_tensor(state, network_version=network_version).unsqueeze(0).to(device)
+	with torch.inference_mode():
 		policy, value = model(observation)
 	if device.type == "cuda":
 		torch.cuda.synchronize(device)
@@ -46,6 +50,7 @@ def main() -> int:
 	print(f"policy_device={policy.device}")
 	print(f"value_device={value.device}")
 	print(f"policy_shape={tuple(policy.shape)}")
+	print(f"network_version={network_version}")
 	print("cuda_check=OK")
 	return 0
 

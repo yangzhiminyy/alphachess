@@ -1,5 +1,4 @@
 import argparse
-import json
 import os
 import sys
 from typing import List
@@ -7,7 +6,7 @@ from typing import List
 # Add parent directory to path so we can import xq
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from xq.selfplay import SelfPlayConfig, self_play_game, save_jsonl
+from xq.selfplay import SelfPlayConfig, iter_self_play_games, save_jsonl
 
 
 def main() -> None:
@@ -16,11 +15,15 @@ def main() -> None:
     parser.add_argument("--engine", default="mcts", choices=["mcts", "mcts_nn"])
     parser.add_argument("--sims", type=int, default=100)
     parser.add_argument("--max_moves", type=int, default=150)
-    parser.add_argument("--tau_moves", type=int, default=10)
+    parser.add_argument("--tau_moves", type=int, default=30)
     parser.add_argument("--tau_start", type=float, default=1.0)
-    parser.add_argument("--tau_final", type=float, default=0.05)
+    parser.add_argument("--tau_final", type=float, default=0.25)
     parser.add_argument("--model_path", type=str, default=None)
     parser.add_argument("--device", type=str, default="auto", help="auto, cpu, cuda, or cuda:<index>")
+    parser.add_argument("--network_version", choices=["legacy", "v3"], default="v3")
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--inference_batch_size", type=int, default=8)
+    parser.add_argument("--inference_wait_ms", type=float, default=2.0)
     parser.add_argument("--out", type=str, default="selfplay.jsonl")
     args = parser.parse_args()
 
@@ -33,6 +36,7 @@ def main() -> None:
         tau_final=args.tau_final,
         model_path=args.model_path,
         device=args.device,
+        network_version=args.network_version,
     )
 
     # Create output directory if needed
@@ -40,12 +44,36 @@ def main() -> None:
     if out_dir and not os.path.exists(out_dir):
         os.makedirs(out_dir, exist_ok=True)
     
+    evaluator = None
+    if args.engine == "mcts_nn":
+        if not args.model_path:
+            parser.error("--model_path is required for mcts_nn")
+        from xq.device import resolve_torch_device
+        from xq.evaluator import BatchedNeuralEvaluator
+
+        evaluator = BatchedNeuralEvaluator.from_path(
+            args.model_path,
+            resolve_torch_device(args.device),
+            expected_network_version=args.network_version,
+            max_batch_size=args.inference_batch_size,
+            max_wait_ms=args.inference_wait_ms,
+        )
+
     games: List[dict] = []
-    for i in range(args.games):
-        print(f"Playing game {i+1}/{args.games}...")
-        g = self_play_game(cfg)
-        games.append(g)
-        print(f"  Result: {g['result']} ({len(g['records'])} positions)")
+    try:
+        for i, game in enumerate(
+            iter_self_play_games(cfg, args.games, policy_fn=evaluator, workers=args.workers),
+            1,
+        ):
+            games.append(game)
+            print(
+                f"Game {i}/{args.games}: result={game['result']}, "
+                f"cause={game['result_cause']}, positions={len(game['records'])}"
+            )
+    finally:
+        if evaluator is not None:
+            print(f"Evaluator metrics: {evaluator.snapshot_metrics()}")
+            evaluator.close()
 
     save_jsonl(args.out, games)
     print(f"Saved {len(games)} games to {args.out}")

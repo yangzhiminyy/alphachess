@@ -2,29 +2,24 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import constants as C
 from .state import GameState
 from .mcts import MCTS
-from .policy import legal_move_mask
 
 
 PolicyFn = Callable[[GameState], Tuple[List[float], float]]
 
 
 def default_policy_fn() -> PolicyFn:
-	def _pf(state: GameState) -> Tuple[List[float], float]:
-		mask = legal_move_mask(state)
-		legal_count = sum(1 for x in mask if x > 0)
-		p = [0.0] * (C.NUM_SQUARES * C.NUM_SQUARES)
-		if legal_count > 0:
-			w = 1.0 / legal_count
-			for i, v in enumerate(mask):
-				if v > 0:
-					p[i] = w
+	def _pf(state: GameState, legal_actions=None):
+		# MCTS already owns the legal list, so keep the baseline prior sparse too.
+		p = {int(action): 1.0 for action in (legal_actions or ())}
 		# simple material value
 		score = 0
 		weights = {
@@ -45,6 +40,7 @@ def default_policy_fn() -> PolicyFn:
 		val = math.tanh(pov / 2000.0)
 		return p, float(val)
 
+	_pf.accepts_legal_actions = True
 	return _pf
 
 
@@ -53,29 +49,38 @@ class SelfPlayConfig:
 	engine: str = "mcts"  # "mcts" or "mcts_nn"
 	sims: int = 200
 	max_moves: int = 512
-	tau_moves: int = 10  # use high temperature for first N moves
+	tau_moves: int = 30  # use high temperature for first N moves
 	tau_start: float = 1.0
-	tau_final: float = 0.05
+	tau_final: float = 0.25
 	resign_threshold: Optional[float] = None  # not used in baseline
 	model_path: Optional[str] = None
 	allow_model_fallback: bool = True
 	device: str = "auto"
+	network_version: str = "legacy"
+	should_stop: Optional[Callable[[], bool]] = None
 	# payload size controls
 	store_planes: bool = True
 	store_pi: bool = True
 
 
-def _select_with_temperature(probs: Dict[int, float], tau: float) -> int:
+def temperature_distribution(probs: Dict[int, float], tau: float) -> Dict[int, float]:
+	"""Apply temperature once to a normalized visit distribution."""
+	if not probs:
+		return {}
 	if tau <= 1e-6:
-		return max(probs.items(), key=lambda kv: kv[1])[0]
-	# convert to weights^ (1/tau)
+		best = max(probs.items(), key=lambda kv: kv[1])[0]
+		return {key: 1.0 if key == best else 0.0 for key in probs}
 	weights = {k: (v ** (1.0 / tau)) for k, v in probs.items()}
 	s = sum(weights.values())
 	if s <= 0:
-		return random.choice(list(probs.keys()))
-	keys = list(weights.keys())
-	ws = [weights[k] / s for k in keys]
-	return random.choices(keys, weights=ws, k=1)[0]
+		uniform = 1.0 / len(probs)
+		return {key: uniform for key in probs}
+	return {key: weight / s for key, weight in weights.items()}
+
+
+def _sample_distribution(probs: Dict[int, float]) -> int:
+	keys = list(probs)
+	return random.choices(keys, weights=[probs[key] for key in keys], k=1)[0]
 
 
 def _result_value(state: GameState) -> int:
@@ -90,66 +95,56 @@ def _result_value(state: GameState) -> int:
 	return 0
 
 
-def self_play_game(config: SelfPlayConfig) -> Dict:
+def self_play_game(config: SelfPlayConfig, policy_fn: Optional[PolicyFn] = None) -> Dict:
 	state = GameState()
 	state.setup_starting_position()
 	mcts = MCTS()
-	# choose policy function
-	policy_fn: PolicyFn
-	if config.engine == "mcts_nn":
+	owned_evaluator = None
+	effective_network_version = config.network_version
+	if policy_fn is not None:
+		effective_network_version = str(getattr(policy_fn, "network_version", effective_network_version))
+	elif config.engine == "mcts_nn":
 		try:
-			from .nn import XQNet, state_to_tensor  # type: ignore
 			from .device import resolve_torch_device
-			import torch  # type: ignore
+			from .evaluator import NeuralEvaluator
+
 			device = resolve_torch_device(config.device)
-			model = XQNet().to(device)
-			if config.model_path:
-				sd = torch.load(config.model_path, map_location=device)
-				model.load_state_dict(sd)
-			model.eval()
-
-			def _pf(s: GameState):
-				with torch.no_grad():
-					x = state_to_tensor(s).unsqueeze(0).to(device)
-					logits, v = model(x)
-					policy = torch.softmax(logits[0], dim=-1).tolist()
-					return policy, float(v.item())
-
-			policy_fn = _pf
+			if not config.model_path:
+				raise ValueError("neural self-play requires model_path")
+			expected = None if config.network_version == "auto" else config.network_version
+			owned_evaluator = NeuralEvaluator.from_path(config.model_path, device, expected)
+			policy_fn = owned_evaluator
+			effective_network_version = owned_evaluator.network_version
 		except Exception as exc:
 			if not config.allow_model_fallback:
 				raise RuntimeError(f"failed to load neural self-play model: {exc}") from exc
 			policy_fn = default_policy_fn()
+			effective_network_version = "legacy"
 	else:
 		policy_fn = default_policy_fn()
+		if effective_network_version == "auto":
+			effective_network_version = "legacy"
 
 	records: List[Dict] = []
 	moves_san: List[Dict] = []
+	root = None
+	aborted = False
 	for ply in range(config.max_moves):
-		root = mcts.run(state, policy_fn, num_simulations=config.sims)
-		tau = config.tau_start if ply < config.tau_moves else config.tau_final
-		probs = mcts.action_probs(root, tau=tau)
-		if not probs:
+		if config.should_stop is not None and config.should_stop():
+			aborted = True
 			break
-		# sample move index
-		idx = _select_with_temperature(probs, tau)
-		from_sq = idx // C.NUM_SQUARES
-		to_sq = idx % C.NUM_SQUARES
-		# find move object
-		move_obj = None
-		for cand in state.generate_legal_moves():
-			if cand.from_sq == from_sq and cand.to_sq == to_sq:
-				move_obj = cand
-				break
+		root = mcts.run(state, policy_fn, num_simulations=config.sims, root=root)
+		tau = config.tau_start if ply < config.tau_moves else config.tau_final
+		visit_policy = mcts.action_probs(root, tau=1.0)
+		if not visit_policy:
+			break
+		sampling_policy = temperature_distribution(visit_policy, tau)
+		idx = _sample_distribution(sampling_policy)
+		move_obj = root.moves.get(idx)
 		if move_obj is None:
-			# fallback to argmax
-			best_idx = max(probs.items(), key=lambda kv: kv[1])[0]
-			from_sq = best_idx // C.NUM_SQUARES
-			to_sq = best_idx % C.NUM_SQUARES
-			for cand in state.generate_legal_moves():
-				if cand.from_sq == from_sq and cand.to_sq == to_sq:
-					move_obj = cand
-					break
+			best_idx = max(visit_policy.items(), key=lambda kv: kv[1])[0]
+			idx = best_idx
+			move_obj = root.moves.get(best_idx)
 		if move_obj is None:
 			break
 		# record training sample from current state's POV
@@ -157,34 +152,99 @@ def self_play_game(config: SelfPlayConfig) -> Dict:
 			"player": 1 if state.side_to_move == C.RED else -1,
 		}
 		if config.store_planes:
-			rec["planes"] = state.to_planes()
+			from .nn import observation_planes
+
+			rec["planes"] = observation_planes(state, effective_network_version)
 		if config.store_pi:
-			rec["pi"] = {str(k): float(v) for k, v in probs.items()}
+			rec["pi"] = {str(k): float(v) for k, v in visit_policy.items()}
 		records.append(rec)
 		moves_san.append({"from": move_obj.from_sq, "to": move_obj.to_sq, "move_id": int(move_obj)})
 		state.apply_move(move_obj)
+		root = root.children.get(idx)
 		res = state.adjudicate_result()
 		if res is not None:
 			break
 
 	# outcome and assign z to each record
 	final = _result_value(state)
+	_result, terminal_cause = state.adjudicate_result_with_cause()
+	if aborted:
+		terminal_cause = "stopped"
+	elif terminal_cause is None:
+		terminal_cause = "move_limit" if len(records) >= config.max_moves else "ongoing"
 	for rec in records:
 		player = rec["player"]
 		rec["z"] = final if player == 1 else -final
 		# optionally drop player field
 		del rec["player"]
 
-	return {
+	game = {
 		"moves": moves_san,
 		"result": final,
+		"result_cause": terminal_cause,
+		"network_version": effective_network_version,
+		"observation_version": 3 if effective_network_version == "v3" else 1,
+		"aborted": aborted,
 		"records": records,
 	}
+	if owned_evaluator is not None:
+		owned_evaluator.close()
+	return game
+
+
+def iter_self_play_games(
+	config: SelfPlayConfig,
+	n_games: int,
+	policy_fn: Optional[PolicyFn] = None,
+	workers: int = 1,
+) -> Iterable[Dict]:
+	"""Yield completed games, allowing neural requests to batch across workers."""
+	if n_games <= 0:
+		return
+	worker_count = max(1, min(int(workers), n_games))
+	if worker_count == 1:
+		for game_index in range(n_games):
+			game = self_play_game(config, policy_fn=policy_fn)
+			game["game_id"] = game_index
+			yield game
+		return
+	with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="alphachess-selfplay") as pool:
+		future_to_id = {
+			pool.submit(self_play_game, config, policy_fn): game_index for game_index in range(n_games)
+		}
+		for future in as_completed(future_to_id):
+			game = future.result()
+			game["game_id"] = future_to_id[future]
+			yield game
 
 
 def save_jsonl(path: str, games: List[Dict]) -> None:
 	with open(path, "w", encoding="utf-8") as f:
 		for g in games:
 			f.write(json.dumps(g, ensure_ascii=False) + "\n")
+
+
+def append_jsonl_game(path: str, game: Dict) -> None:
+	"""Append one durable game, discarding only an incomplete crash tail."""
+	payload = (json.dumps(game, ensure_ascii=False) + "\n").encode("utf-8")
+	with open(path, "ab+") as replay_file:
+		replay_file.seek(0, os.SEEK_END)
+		end = replay_file.tell()
+		if end > 0:
+			replay_file.seek(end - 1)
+			if replay_file.read(1) != b"\n":
+				# A process interruption may leave only the current game's line.
+				position = end - 1
+				while position >= 0:
+					replay_file.seek(position)
+					if replay_file.read(1) == b"\n":
+						position += 1
+						break
+					position -= 1
+				replay_file.truncate(max(position, 0))
+		replay_file.seek(0, os.SEEK_END)
+		replay_file.write(payload)
+		replay_file.flush()
+		os.fsync(replay_file.fileno())
 
 

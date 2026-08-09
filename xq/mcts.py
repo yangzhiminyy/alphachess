@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass, field
-from typing import Callable, Dict, Optional, Tuple, List
+from dataclasses import dataclass
+from typing import Callable, Dict, Optional, Tuple, List, Union
 
 from .state import GameState
-from .policy import legal_move_mask, move_index
+from .policy import move_index
 from .move import Move
 from . import constants as C
 
 
-PolicyFn = Callable[[GameState], Tuple[List[float], float]]  # returns (policy over 8100, value in [-1,1]]
+PolicyOutput = Union[List[float], Dict[int, float]]
+PolicyFn = Callable[[GameState], Tuple[PolicyOutput, float]]
 
 
 @dataclass
@@ -28,6 +29,7 @@ class Node:
 		self.prior = prior
 		self.children: Dict[int, Node] = {}
 		self.edges: Dict[int, EdgeStats] = {}
+		self.moves: Dict[int, Move] = {}
 		self.is_expanded: bool = False
 
 	def total_visit(self) -> int:
@@ -40,9 +42,20 @@ class MCTS:
 		self.dirichlet_alpha = dirichlet_alpha
 		self.dirichlet_frac = dirichlet_frac
 
-	def run(self, root_state: GameState, policy_fn: PolicyFn, num_simulations: int = 200, time_limit_s: Optional[float] = None) -> Node:
-		root = Node(parent=None, prior=1.0)
-		self._expand(root_state, root, policy_fn, add_noise=True)
+	def run(
+		self,
+		root_state: GameState,
+		policy_fn: PolicyFn,
+		num_simulations: int = 200,
+		time_limit_s: Optional[float] = None,
+		root: Optional[Node] = None,
+	) -> Node:
+		root = root or Node(parent=None, prior=1.0)
+		root.parent = None
+		if root.is_expanded:
+			self._add_root_noise(root)
+		else:
+			self._expand(root_state, root, policy_fn, add_noise=True)
 		start_t = None
 		if time_limit_s is not None:
 			import time
@@ -57,7 +70,7 @@ class MCTS:
 			node = root
 			# Selection
 			while node.is_expanded and node.children:
-				move, move_idx = self._select(state, node)
+				move, move_idx = self._select(node)
 				path.append((node, move, move_idx))
 				state.apply_move(move)
 				node = node.children[move_idx]
@@ -67,7 +80,7 @@ class MCTS:
 			self._backup(path, value)
 		return root
 
-	def _select(self, state: GameState, node: Node) -> Tuple[Move, int]:
+	def _select(self, node: Node) -> Tuple[Move, int]:
 		N_sum = node.total_visit() + 1
 		best_score = -1e9
 		best = None
@@ -78,17 +91,14 @@ class MCTS:
 				best_score = score
 				best = move_idx
 		assert best is not None
-		from_sq = best // C.NUM_SQUARES
-		to_sq = best % C.NUM_SQUARES
-		pt = C.piece_type(state.board[from_sq])
-		move = Move.make(from_sq, to_sq, pt)
-		return move, best
+		return node.moves[best], best
 
 	def _expand(self, state: GameState, node: Node, policy_fn: PolicyFn, add_noise: bool = False) -> float:
 		# Values in MCTS are always from the current state's side-to-move POV.
 		# Check terminal positions before the expanded guard so revisiting a
 		# terminal leaf continues to back up the exact result rather than zero.
-		result = state.adjudicate_result()
+		legal_moves = state.generate_legal_moves()
+		result = state.adjudicate_result(legal_moves)
 		if result is not None:
 			node.is_expanded = True
 			if result == "draw":
@@ -98,22 +108,24 @@ class MCTS:
 		if node.is_expanded:
 			# return leaf value (side_to_move POV)
 			return 0.0
-		mask = legal_move_mask(state)
-		policy, value = policy_fn(state)
-		# mask illegal
+		legal_by_action = {move_index(move.from_sq, move.to_sq): move for move in legal_moves}
+		if getattr(policy_fn, "accepts_legal_actions", False):
+			policy, value = policy_fn(state, list(legal_by_action))
+		else:
+			policy, value = policy_fn(state)
 		s = 0.0
 		priors: Dict[int, float] = {}
-		for i in range(C.NUM_SQUARES * C.NUM_SQUARES):
-			p = policy[i] * mask[i]
+		for action in legal_by_action:
+			p = float(policy.get(action, 0.0) if isinstance(policy, dict) else policy[action])
 			if p > 0:
-				priors[i] = p
+				priors[action] = p
 				s += p
 		if s > 0:
 			for k in priors:
 				priors[k] /= s
 		else:
 			# No prior; uniform over legal
-			legal_indices = [i for i in range(len(mask)) if mask[i] > 0]
+			legal_indices = list(legal_by_action)
 			w = 1.0 / max(1, len(legal_indices))
 			priors = {i: w for i in legal_indices}
 		# Optional Dirichlet noise at root
@@ -126,8 +138,18 @@ class MCTS:
 		for idx, p in priors.items():
 			node.edges[idx] = EdgeStats(P=p)
 			node.children[idx] = Node(parent=node, prior=p)
+			node.moves[idx] = legal_by_action[idx]
 		node.is_expanded = True
 		return value
+
+	def _add_root_noise(self, root: Node) -> None:
+		if not root.edges:
+			return
+		legal_indices = list(root.edges)
+		noise = _sample_dirichlet(len(legal_indices), self.dirichlet_alpha)
+		for i, idx in enumerate(legal_indices):
+			edge = root.edges[idx]
+			edge.P = (1 - self.dirichlet_frac) * edge.P + self.dirichlet_frac * noise[i]
 
 	def _backup(self, path: List[Tuple[Node, Move, int]], value: float) -> None:
 		# value is from the leaf side-to-move POV. The last edge belongs to the

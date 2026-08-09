@@ -34,45 +34,39 @@ except Exception:
 
 games: Dict[str, GameState] = {}
 _loaded_model = None
-_model_path_cache = "models/latest.pt"
-_model_type_cache = "legacy"  # "legacy" or "generic"
+_model_path_cache = "models/v3/latest.pt"
+_model_type_cache = "v3"
 
 
 def _load_model(model_path: str):
-    """
-    Load either legacy XQNet or generic PolicyValueNet based on state_dict keys.
-    Returns (model, model_type) where model_type is "legacy" or "generic".
-    """
-    import torch
+    """Load a versioned v3 checkpoint or a compatible historical checkpoint."""
     import os
     
     if not os.path.exists(model_path):
         return None, None
     
     try:
-        # Load state dict to inspect keys
-        state_dict = torch.load(model_path, map_location='cpu')
-        
-        # Check if it's generic (has batch norm keys) or legacy
-        has_bn = any('bn' in key for key in state_dict.keys())
-        
-        if has_bn:
-            # Generic model
+        from xq.model_io import load_checkpoint
+
+        checkpoint = load_checkpoint(model_path, "cpu")
+        checkpoint.model.eval()
+        return checkpoint.model, checkpoint.network_version
+    except Exception as e:
+        # Retain support for raw checkpoints from the older generic framework.
+        try:
+            import torch
             from alphazero.network import create_xiangqi_net
+
+            state_dict = torch.load(model_path, map_location="cpu")
+            if not isinstance(state_dict, dict) or not any("bn" in key for key in state_dict):
+                raise e
             model = create_xiangqi_net()
             model.load_state_dict(state_dict)
             model.eval()
             return model, "generic"
-        else:
-            # Legacy model
-            from xq.nn import XQNet
-            model = XQNet()
-            model.load_state_dict(state_dict)
-            model.eval()
-            return model, "legacy"
-    except Exception as e:
-        print(f"Error loading model: {e}")
-        return None, None
+        except Exception:
+            print(f"Error loading model: {e}")
+            return None, None
 
 
 def _sq_to_coord(sq: int, one_based: bool = False) -> str:
@@ -325,7 +319,8 @@ def human_ai(game_id: str, body: HumanAiBody):
                 import torch  # type: ignore
                 def policy_fn(state: GameState):  # type: ignore
                     with torch.no_grad():
-                        x = state_to_tensor(state).unsqueeze(0)
+                        network_version = "v3" if _model_type_cache == "v3" else "legacy"
+                        x = state_to_tensor(state, network_version=network_version).unsqueeze(0)
                         logits, v = _loaded_model(x)
                         policy = torch.softmax(logits[0], dim=-1).tolist()
                         return policy, float(v.item())
@@ -334,12 +329,7 @@ def human_ai(game_id: str, body: HumanAiBody):
         probs = mcts.action_probs(root, tau=body.tau)
         if probs:
             best_idx = max(probs.items(), key=lambda kv: kv[1])[0]
-            from_sq = best_idx // C.NUM_SQUARES
-            to_sq = best_idx % C.NUM_SQUARES
-            for cand in s.generate_legal_moves():
-                if cand.from_sq == from_sq and cand.to_sq == to_sq:
-                    ai_move_obj = cand
-                    break
+            ai_move_obj = root.moves.get(best_idx)
     else:
         raise HTTPException(status_code=400, detail="unknown engine; use 'ab' or 'mcts' or 'mcts_nn'")
 
@@ -367,19 +357,21 @@ def health():
 
 
 @app.get("/api/model/info")
-def model_info(model_path: str = "models/latest.pt", offset: int = 0, limit: int = 20):
+def model_info(model_path: str = "models/v3/latest.pt", offset: int = 0, limit: int = 20):
     import os
     if not os.path.exists(model_path):
         raise HTTPException(status_code=404, detail="Model file not found")
     
     try:
-        import torch
-        from xq.nn import XQNet
-        
-        # Load model
-        model = XQNet()
-        state_dict = torch.load(model_path, map_location="cpu")
-        model.load_state_dict(state_dict)
+        from xq.model_io import load_checkpoint
+
+        checkpoint = load_checkpoint(model_path, "cpu")
+        model = checkpoint.model
+        network_version = checkpoint.network_version
+        model_config = checkpoint.model_config
+        in_channels = int(model_config.get("in_channels", 18 if network_version == "v3" else 15))
+        channels = int(model_config.get("channels", 64))
+        num_blocks = int(model_config.get("num_blocks", 3))
         
         # Get model structure
         structure = []
@@ -416,17 +408,17 @@ def model_info(model_path: str = "models/latest.pt", offset: int = 0, limit: int
         }
         
         # Add input node
-        topology["nodes"].append({"id": "input", "label": "Input\n[15,10,9]", "type": "input"})
+        topology["nodes"].append({"id": "input", "label": f"Input\n[{in_channels},10,9]", "type": "input"})
         
         # Add stem
-        topology["nodes"].append({"id": "stem", "label": "Stem Conv\n64 channels", "type": "conv"})
+        topology["nodes"].append({"id": "stem", "label": f"Stem Conv\n{channels} channels", "type": "conv"})
         topology["edges"].append({"from": "input", "to": "stem"})
         
         # Add residual blocks
         prev = "stem"
-        for i in range(3):
+        for i in range(num_blocks):
             block_id = f"block{i}"
-            topology["nodes"].append({"id": block_id, "label": f"ResBlock {i+1}\n64 channels", "type": "residual"})
+            topology["nodes"].append({"id": block_id, "label": f"ResBlock {i+1}\n{channels} channels", "type": "residual"})
             topology["edges"].append({"from": prev, "to": block_id})
             prev = block_id
         
@@ -451,10 +443,12 @@ def model_info(model_path: str = "models/latest.pt", offset: int = 0, limit: int
         return {
             "model_path": model_path,
             "file_size_mb": round(file_size_mb, 2),
+            "network_version": network_version,
+            "generation": checkpoint.generation,
             "architecture": {
-                "in_channels": 15,
-                "channels": 64,
-                "num_blocks": 3,
+                "in_channels": in_channels,
+                "channels": channels,
+                "num_blocks": num_blocks,
                 "policy_output": 8100,
                 "value_output": 1
             },
@@ -485,7 +479,7 @@ def list_models():
         return {"models": []}
     
     models = []
-    for path in glob.glob(os.path.join(models_dir, "*.pt")):
+    for path in glob.glob(os.path.join(models_dir, "**", "*.pt"), recursive=True):
         file_size = os.path.getsize(path)
         file_size_mb = file_size / (1024 * 1024)
         models.append({
@@ -504,18 +498,26 @@ class TrainLoopBody(BaseModel):
     games_per_batch: int = 10
     sims_per_move: int = 100
     max_moves: int = 150
+    tau_moves: int = 30
+    tau_start: float = 1.0
+    tau_final: float = 0.25
+    selfplay_workers: int = 8
+    inference_batch_size: int = 8
+    inference_wait_ms: float = 2.0
     train_epochs: int = 3
-    train_batch_size: int = 32
+    train_batch_size: int = 128
     train_lr: float = 1e-3
     max_iterations: int = 100
-    model_path: str = "models/latest.pt"
-    data_dir: str = "data"
+    network_version: str = "v3"
+    model_path: str = "models/v3/latest.pt"
+    data_dir: str = "data/v3"
     use_nn: bool = True
     replay_window_files: int = 20
     replay_max_samples: int = 50000
     arena_games: int = 4
     arena_sims: int = 50
     promotion_threshold: float = 0.55
+    warmup_generations: int = 3
     device: str = "auto"
 
 
@@ -531,10 +533,17 @@ def start_training(body: TrainLoopBody):
         games_per_batch=body.games_per_batch,
         sims_per_move=body.sims_per_move,
         max_moves=body.max_moves,
+        tau_moves=body.tau_moves,
+        tau_start=body.tau_start,
+        tau_final=body.tau_final,
+        selfplay_workers=body.selfplay_workers,
+        inference_batch_size=body.inference_batch_size,
+        inference_wait_ms=body.inference_wait_ms,
         train_epochs=body.train_epochs,
         train_batch_size=body.train_batch_size,
         train_lr=body.train_lr,
         max_iterations=body.max_iterations,
+        network_version=body.network_version,
         model_path=body.model_path,
         data_dir=body.data_dir,
         use_nn=body.use_nn,
@@ -543,6 +552,7 @@ def start_training(body: TrainLoopBody):
         arena_games=body.arena_games,
         arena_sims=body.arena_sims,
         promotion_threshold=body.promotion_threshold,
+        warmup_generations=body.warmup_generations,
         device=body.device,
     )
     
@@ -621,13 +631,7 @@ def best_move(game_id: str, engine: str = "ab", depth: int = 3, sims: int = 100,
         if not probs:
             return {"best": None, "score": None, "pi": {}}
         best_idx = max(probs.items(), key=lambda kv: kv[1])[0]
-        from_sq = best_idx // C.NUM_SQUARES
-        to_sq = best_idx % C.NUM_SQUARES
-        mv = None
-        for cand in s.generate_legal_moves():
-            if cand.from_sq == from_sq and cand.to_sq == to_sq:
-                mv = cand
-                break
+        mv = root.moves.get(best_idx)
         return {
             "best": (None if mv is None else {"from": mv.from_sq, "to": mv.to_sq, "move_id": int(mv)}),
             "pi": {str(k): v for k, v in probs.items()},
@@ -659,7 +663,8 @@ def best_move(game_id: str, engine: str = "ab", depth: int = 3, sims: int = 100,
             from xq.nn import state_to_tensor
             import torch
             with torch.no_grad():
-                x = state_to_tensor(state).unsqueeze(0)
+                network_version = "v3" if _model_type_cache == "v3" else "legacy"
+                x = state_to_tensor(state, network_version=network_version).unsqueeze(0)
                 logits, v = _loaded_model(x)
                 policy = torch.softmax(logits[0], dim=-1).tolist()
                 return policy, float(v.item())
@@ -670,13 +675,7 @@ def best_move(game_id: str, engine: str = "ab", depth: int = 3, sims: int = 100,
         if not probs:
             return {"best": None, "score": None, "pi": {}}
         best_idx = max(probs.items(), key=lambda kv: kv[1])[0]
-        from_sq = best_idx // C.NUM_SQUARES
-        to_sq = best_idx % C.NUM_SQUARES
-        mv = None
-        for cand in s.generate_legal_moves():
-            if cand.from_sq == from_sq and cand.to_sq == to_sq:
-                mv = cand
-                break
+        mv = root.moves.get(best_idx)
         return {
             "best": (None if mv is None else {"from": mv.from_sq, "to": mv.to_sq, "move_id": int(mv)}),
             "pi": {str(k): v for k, v in probs.items()},
@@ -718,11 +717,12 @@ from pydantic import BaseModel
 class SelfPlayBody(BaseModel):
     engine: str = "mcts"  # "mcts" or "mcts_nn"
     device: str = "auto"
+    network_version: str = "v3"
     sims: int = 100
     max_moves: int = 150
-    tau_moves: int = 10
+    tau_moves: int = 30
     tau_start: float = 1.0
-    tau_final: float = 0.05
+    tau_final: float = 0.25
     model_path: Optional[str] = None
     compact: bool = True  # if true, omit planes and pi in records
 
@@ -734,6 +734,7 @@ def selfplay(body: SelfPlayBody):
     cfg = SelfPlayConfig(
         engine=body.engine,
         device=body.device,
+        network_version=body.network_version,
         sims=body.sims,
         max_moves=body.max_moves,
         tau_moves=body.tau_moves,

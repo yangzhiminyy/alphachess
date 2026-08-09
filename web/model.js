@@ -102,7 +102,7 @@ function TopologyGraph({ topology }){
 function ModelViewer(){
 	const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:8000');
 	const [models, setModels] = useState([]);
-	const [selectedModel, setSelectedModel] = useState('models/latest.pt');
+	const [selectedModel, setSelectedModel] = useState('models/v3/latest.pt');
 	const [modelInfo, setModelInfo] = useState(null);
 	const [loading, setLoading] = useState(false);
 	const [structureOffset, setStructureOffset] = useState(0);
