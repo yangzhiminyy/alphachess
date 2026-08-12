@@ -49,13 +49,15 @@ class MCTS:
 		num_simulations: int = 200,
 		time_limit_s: Optional[float] = None,
 		root: Optional[Node] = None,
+		add_root_noise: bool = True,
 	) -> Node:
 		root = root or Node(parent=None, prior=1.0)
 		root.parent = None
 		if root.is_expanded:
-			self._add_root_noise(root)
+			if add_root_noise:
+				self._add_root_noise(root)
 		else:
-			self._expand(root_state, root, policy_fn, add_noise=True)
+			self._expand(root_state, root, policy_fn, add_noise=add_root_noise)
 		start_t = None
 		if time_limit_s is not None:
 			import time
@@ -117,9 +119,11 @@ class MCTS:
 		priors: Dict[int, float] = {}
 		for action in legal_by_action:
 			p = float(policy.get(action, 0.0) if isinstance(policy, dict) else policy[action])
-			if p > 0:
-				priors[action] = p
-				s += p
+			# Keep every legal edge even when a softmax underflows to exactly zero.
+			# Replay can then carry the complete legal support used by masked loss.
+			p = max(0.0, p)
+			priors[action] = p
+			s += p
 		if s > 0:
 			for k in priors:
 				priors[k] /= s

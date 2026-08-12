@@ -18,6 +18,9 @@ except ImportError:
 
 LEGACY_INPUT_CHANNELS = 15
 V3_INPUT_CHANNELS = 18
+V4_INPUT_CHANNELS = 20
+V4_PLY_REFERENCE = 150
+V4_NO_CAPTURE_REFERENCE = 120
 
 
 def state_to_planes_v3(state) -> List[List[float]]:
@@ -36,8 +39,26 @@ def state_to_planes_v3(state) -> List[List[float]]:
 	return planes
 
 
+def state_to_planes_v4(state) -> List[List[float]]:
+	"""Add observable game progress to the v3 repetition/last-move planes."""
+	planes = state_to_planes_v3(state)
+	ply = max(0, len(state.history) - 1)
+	no_capture_plies = 0
+	for captured in reversed(state.history_capture[1:]):
+		if captured:
+			break
+		no_capture_plies += 1
+	ply_value = min(ply / V4_PLY_REFERENCE, 1.0)
+	no_capture_value = min(no_capture_plies / V4_NO_CAPTURE_REFERENCE, 1.0)
+	planes.append([ply_value] * C.NUM_SQUARES)
+	planes.append([no_capture_value] * C.NUM_SQUARES)
+	return planes
+
+
 def observation_planes(state, network_version: str = "legacy") -> List[List[float]]:
 	version = (network_version or "legacy").strip().lower()
+	if version == "v4":
+		return state_to_planes_v4(state)
 	if version == "v3":
 		return state_to_planes_v3(state)
 	if version != "legacy":
@@ -50,7 +71,7 @@ def state_to_tensor(state, history_k: int = 1, network_version: str = "legacy") 
 	Currently uses 15 planes (14 pieces + 1 side-to-move). History stacking is stubbed (k=1).
 	"""
 	if history_k != 1:
-		raise ValueError("history_k stacking is not supported; use network_version='v3' for history features")
+		raise ValueError("history_k stacking is not supported; use a versioned observation for history features")
 	planes = observation_planes(state, network_version)
 	return torch.tensor(planes, dtype=torch.float32).reshape(len(planes), C.RANKS, C.FILES)
 
@@ -131,6 +152,20 @@ class XQNetV3(nn.Module):
 		value = F.relu(self.v_fc1(value))
 		value = torch.tanh(self.v_fc2(value))
 		return policy, value.squeeze(-1)
+
+
+class XQNetV4(XQNetV3):
+	"""Progress-aware compact network; topology is migration-compatible with v3."""
+
+	def __init__(
+		self,
+		in_channels: int = V4_INPUT_CHANNELS,
+		channels: int = 64,
+		num_blocks: int = 3,
+		policy_channels: int = 16,
+		policy_hidden: int = 256,
+	) -> None:
+		super().__init__(in_channels, channels, num_blocks, policy_channels, policy_hidden)
 
 
 class ResidualBlock(nn.Module):

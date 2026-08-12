@@ -20,7 +20,7 @@ def main() -> None:
     parser.add_argument("--tau_final", type=float, default=0.25)
     parser.add_argument("--model_path", type=str, default=None)
     parser.add_argument("--device", type=str, default="auto", help="auto, cpu, cuda, or cuda:<index>")
-    parser.add_argument("--network_version", choices=["legacy", "v3"], default="v3")
+    parser.add_argument("--network_version", choices=["legacy", "v3", "v4"], default="v4")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--inference_batch_size", type=int, default=8)
     parser.add_argument("--inference_wait_ms", type=float, default=2.0)

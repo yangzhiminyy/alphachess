@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Query
-from pydantic import BaseModel
-from typing import Optional, List, Dict
+from pydantic import BaseModel, Field, model_validator
+from typing import Optional, List, Dict, Literal, Tuple
 import uuid
 import math
 
@@ -34,12 +34,14 @@ except Exception:
 
 games: Dict[str, GameState] = {}
 _loaded_model = None
-_model_path_cache = "models/v3/latest.pt"
-_model_type_cache = "v3"
+_model_path_cache = "models/v4/latest.pt"
+_model_type_cache = "v4"
+_training_lock = threading.Lock()
+_training_thread: Optional[threading.Thread] = None
 
 
 def _load_model(model_path: str):
-    """Load a versioned v3 checkpoint or a compatible historical checkpoint."""
+    """Load a versioned v4/v3 checkpoint or a compatible historical checkpoint."""
     import os
     
     if not os.path.exists(model_path):
@@ -319,7 +321,7 @@ def human_ai(game_id: str, body: HumanAiBody):
                 import torch  # type: ignore
                 def policy_fn(state: GameState):  # type: ignore
                     with torch.no_grad():
-                        network_version = "v3" if _model_type_cache == "v3" else "legacy"
+                        network_version = _model_type_cache if _model_type_cache in ("v3", "v4") else "legacy"
                         x = state_to_tensor(state, network_version=network_version).unsqueeze(0)
                         logits, v = _loaded_model(x)
                         policy = torch.softmax(logits[0], dim=-1).tolist()
@@ -357,7 +359,7 @@ def health():
 
 
 @app.get("/api/model/info")
-def model_info(model_path: str = "models/v3/latest.pt", offset: int = 0, limit: int = 20):
+def model_info(model_path: str = "models/v4/latest.pt", offset: int = 0, limit: int = 20):
     import os
     if not os.path.exists(model_path):
         raise HTTPException(status_code=404, detail="Model file not found")
@@ -369,9 +371,12 @@ def model_info(model_path: str = "models/v3/latest.pt", offset: int = 0, limit: 
         model = checkpoint.model
         network_version = checkpoint.network_version
         model_config = checkpoint.model_config
-        in_channels = int(model_config.get("in_channels", 18 if network_version == "v3" else 15))
+        default_channels = 20 if network_version == "v4" else (18 if network_version == "v3" else 15)
+        in_channels = int(model_config.get("in_channels", default_channels))
         channels = int(model_config.get("channels", 64))
         num_blocks = int(model_config.get("num_blocks", 3))
+        policy_channels = int(model_config.get("policy_channels", 32))
+        policy_hidden = model_config.get("policy_hidden")
         
         # Get model structure
         structure = []
@@ -423,12 +428,15 @@ def model_info(model_path: str = "models/v3/latest.pt", offset: int = 0, limit: 
             prev = block_id
         
         # Policy head
-        topology["nodes"].append({"id": "p_conv", "label": "Policy Conv\n32 channels", "type": "conv"})
+        topology["nodes"].append({"id": "p_conv", "label": f"Policy Conv\n{policy_channels} channels", "type": "conv"})
         topology["edges"].append({"from": prev, "to": "p_conv"})
-        topology["nodes"].append({"id": "p_fc", "label": "Policy FC\n8100", "type": "dense"})
-        topology["edges"].append({"from": "p_conv", "to": "p_fc"})
+        policy_prev = "p_conv"
+        if policy_hidden is not None:
+            topology["nodes"].append({"id": "p_hidden", "label": f"Policy Hidden\n{policy_hidden}", "type": "dense"})
+            topology["edges"].append({"from": policy_prev, "to": "p_hidden"})
+            policy_prev = "p_hidden"
         topology["nodes"].append({"id": "policy_out", "label": "Policy Output\n[8100]", "type": "output"})
-        topology["edges"].append({"from": "p_fc", "to": "policy_out"})
+        topology["edges"].append({"from": policy_prev, "to": "policy_out"})
         
         # Value head
         topology["nodes"].append({"id": "v_conv", "label": "Value Conv\n32 channels", "type": "conv"})
@@ -449,6 +457,8 @@ def model_info(model_path: str = "models/v3/latest.pt", offset: int = 0, limit: 
                 "in_channels": in_channels,
                 "channels": channels,
                 "num_blocks": num_blocks,
+                "policy_channels": policy_channels,
+                "policy_hidden": policy_hidden,
                 "policy_output": 8100,
                 "value_output": 1
             },
@@ -495,87 +505,149 @@ def list_models():
 
 # Training Loop Management
 class TrainLoopBody(BaseModel):
-    games_per_batch: int = 10
-    sims_per_move: int = 100
-    max_moves: int = 150
-    tau_moves: int = 30
-    tau_start: float = 1.0
-    tau_final: float = 0.25
-    selfplay_workers: int = 8
-    inference_batch_size: int = 8
-    inference_wait_ms: float = 2.0
-    train_epochs: int = 3
-    train_batch_size: int = 128
-    train_lr: float = 1e-3
-    max_iterations: int = 100
-    network_version: str = "v3"
-    model_path: str = "models/v3/latest.pt"
-    data_dir: str = "data/v3"
+    games_per_batch: int = Field(default=32, gt=0)
+    sims_per_move: int = Field(default=100, ge=0)
+    max_moves: int = Field(default=150, gt=0)
+    tau_moves: int = Field(default=30, ge=0)
+    tau_start: float = Field(default=1.0, ge=0.0)
+    tau_final: float = Field(default=0.25, ge=0.0)
+    selfplay_workers: int = Field(default=6, gt=0)
+    selfplay_backend: Literal["auto", "process", "thread"] = "auto"
+    inference_batch_size: int = Field(default=8, gt=0)
+    inference_wait_ms: float = Field(default=1.0, ge=0.0)
+    inference_request_timeout_s: float = Field(default=30.0, gt=0.0)
+    worker_shutdown_timeout_s: float = Field(default=10.0, gt=0.0)
+    train_epochs: int = Field(default=1, gt=0)
+    train_batch_size: int = Field(default=128, gt=0)
+    train_lr: float = Field(default=3e-4, gt=0.0)
+    train_min_lr: float = Field(default=3e-5, ge=0.0)
+    train_weight_decay: float = Field(default=1e-4, ge=0.0)
+    train_warmup_steps: int = Field(default=500, ge=0)
+    train_decay_steps: int = Field(default=20000, gt=0)
+    gradient_clip_norm: float = Field(default=1.0, gt=0.0)
+    validation_fraction: float = Field(default=0.10, ge=0.0, lt=1.0)
+    validation_seed: int = 20260812
+    allow_legacy_validation: bool = False
+    early_stopping_patience: int = Field(default=3, gt=0)
+    early_stopping_min_delta: float = Field(default=1e-3, ge=0.0)
+    max_iterations: int = Field(default=100, gt=0)
+    network_version: Literal["v4", "v3", "legacy"] = "v4"
+    model_path: str = "models/v4_1/latest.pt"
+    data_dir: str = "data/selfplay_v4_1"
+    bootstrap_model_path: Optional[str] = "models/v4/latest.pt"
     use_nn: bool = True
-    replay_window_files: int = 20
-    replay_max_samples: int = 50000
-    arena_games: int = 4
-    arena_sims: int = 50
-    promotion_threshold: float = 0.55
-    warmup_generations: int = 3
-    device: str = "auto"
+    replay_window_files: int = Field(default=50, gt=0)
+    replay_max_samples: int = Field(default=80000, gt=0)
+    replay_max_positions_per_game: int = Field(default=64, gt=0)
+    decisive_replay_fraction: float = Field(default=0.40, ge=0.0, le=1.0)
+    repetition_replay_fraction: float = Field(default=0.30, ge=0.0, le=1.0)
+    move_limit_replay_fraction: float = Field(default=0.15, ge=0.0, le=1.0)
+    other_draw_replay_fraction: float = Field(default=0.15, ge=0.0, le=1.0)
+    move_limit_value_weight: float = Field(default=0.05, ge=0.0, le=1.0)
+    mirror_probability: float = Field(default=0.50, ge=0.0, le=1.0)
+    arena_games: Optional[int] = Field(default=None, ge=0)
+    arena_sims: int = Field(default=100, gt=0)
+    arena_interval_batches: int = Field(default=4, gt=0)
+    arena_workers: int = Field(default=6, gt=0)
+    arena_seed: int = 20260812
+    arena_openings_path: Optional[str] = None
+    arena_checkpoints: Tuple[int, ...] = (16, 32, 96)
+    arena_accept_thresholds: Tuple[float, ...] = (0.65, 0.60, 0.55)
+    arena_reject_thresholds: Tuple[float, ...] = (0.35, 0.40, 0.55)
+    arena_confidence_z: float = Field(default=1.6448536269514722, gt=0.0)
+    promotion_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
+    warmup_generations: int = Field(default=0, ge=0)
+    generation_dir: str = "models/v4_1/generations"
+    arena_history_path: str = "models/v4_1/arena_history.jsonl"
+    run_manifest_path: str = "models/v4_1/run_manifest.json"
+    rejected_dir: str = "models/v4_1/rejected"
+    device: str = "cuda"
+
+    def to_train_loop_config(self):
+        """Build the canonical dataclass without duplicating a field mapping."""
+        from xq.train_loop import TrainLoopConfig, resolve_arena_games
+
+        values = self.model_dump()
+        values["arena_games"] = resolve_arena_games(
+            self.network_version,
+            self.arena_games,
+        )
+        return TrainLoopConfig(**values)
+
+    @model_validator(mode="after")
+    def validate_train_loop_configuration(self):
+        from xq.train_loop import validate_train_loop_config
+
+        validate_train_loop_config(self.to_train_loop_config())
+        return self
 
 
 @app.post("/api/train/start")
 def start_training(body: TrainLoopBody):
-    from xq.train_loop import TrainLoopConfig, run_train_loop, get_status, _global_status
-    
-    status = get_status()
-    if status.running:
-        raise HTTPException(status_code=400, detail="Training already running")
-    
-    config = TrainLoopConfig(
-        games_per_batch=body.games_per_batch,
-        sims_per_move=body.sims_per_move,
-        max_moves=body.max_moves,
-        tau_moves=body.tau_moves,
-        tau_start=body.tau_start,
-        tau_final=body.tau_final,
-        selfplay_workers=body.selfplay_workers,
-        inference_batch_size=body.inference_batch_size,
-        inference_wait_ms=body.inference_wait_ms,
-        train_epochs=body.train_epochs,
-        train_batch_size=body.train_batch_size,
-        train_lr=body.train_lr,
-        max_iterations=body.max_iterations,
-        network_version=body.network_version,
-        model_path=body.model_path,
-        data_dir=body.data_dir,
-        use_nn=body.use_nn,
-        replay_window_files=body.replay_window_files,
-        replay_max_samples=body.replay_max_samples,
-        arena_games=body.arena_games,
-        arena_sims=body.arena_sims,
-        promotion_threshold=body.promotion_threshold,
-        warmup_generations=body.warmup_generations,
-        device=body.device,
+    global _training_thread
+    from xq.train_loop import (
+        get_status,
+        prepare_train_loop,
+        run_train_loop,
     )
-    
+
+    config = body.to_train_loop_config()
+
     def callback(msg: str):
         print(f"[TrainLoop] {msg}")
-    
-    # Run in background thread
-    thread = threading.Thread(target=run_train_loop, args=(config, callback), daemon=True)
-    thread.start()
-    
-    return {"status": "started", "config": body.dict()}
+
+    def run_reserved_training() -> None:
+        run_train_loop(config, callback, preinitialized=True)
+
+    with _training_lock:
+        status = get_status()
+        if status.running or (_training_thread is not None and _training_thread.is_alive()):
+            raise HTTPException(status_code=400, detail="Training already running")
+        # Reserve synchronously before publishing the thread. This closes the
+        # double-start and immediate-stop race in the previous API path.
+        prepare_train_loop(config)
+        thread = threading.Thread(
+            target=run_reserved_training,
+            name="alphachess-train-loop",
+            daemon=True,
+        )
+        _training_thread = thread
+        try:
+            thread.start()
+        except BaseException:
+            status.running = False
+            status.phase = "error"
+            raise
+
+    response_config = body.model_dump()
+    response_config["arena_games"] = config.arena_games
+    return {"status": "started", "config": response_config}
 
 
 @app.post("/api/train/stop")
 def stop_training():
     from xq.train_loop import request_stop, get_status
-    
-    status = get_status()
-    if not status.running:
-        return {"status": "not_running"}
-    
-    request_stop()
-    return {"status": "stop_requested"}
+
+    with _training_lock:
+        status = get_status()
+        thread_alive = _training_thread is not None and _training_thread.is_alive()
+        if not status.running and not thread_alive:
+            return {"status": "not_running"}
+        request_stop()
+        return {"status": "stop_requested"}
+
+
+@app.on_event("shutdown")
+def stop_training_on_shutdown() -> None:
+    """Give the exact training thread time to clean up owned child actors."""
+    from xq.train_loop import request_stop
+
+    with _training_lock:
+        thread = _training_thread
+        if thread is None or not thread.is_alive():
+            return
+        request_stop()
+    thread.join(timeout=15.0)
 
 
 @app.get("/api/train/status")
@@ -663,7 +735,7 @@ def best_move(game_id: str, engine: str = "ab", depth: int = 3, sims: int = 100,
             from xq.nn import state_to_tensor
             import torch
             with torch.no_grad():
-                network_version = "v3" if _model_type_cache == "v3" else "legacy"
+                network_version = _model_type_cache if _model_type_cache in ("v3", "v4") else "legacy"
                 x = state_to_tensor(state, network_version=network_version).unsqueeze(0)
                 logits, v = _loaded_model(x)
                 policy = torch.softmax(logits[0], dim=-1).tolist()
@@ -711,13 +783,10 @@ def _simple_material_eval(state: GameState) -> int:
 
 
 # Self-play endpoint (single game; may take time)
-from pydantic import BaseModel
-
-
 class SelfPlayBody(BaseModel):
     engine: str = "mcts"  # "mcts" or "mcts_nn"
     device: str = "auto"
-    network_version: str = "v3"
+    network_version: str = "v4"
     sims: int = 100
     max_moves: int = 150
     tau_moves: int = 30

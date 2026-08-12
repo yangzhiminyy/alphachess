@@ -455,7 +455,7 @@ bash deploy_to_azure.sh
 
 > NVIDIA Pascal/P106 GPU setup and verification: [GPU Training Guide](docs/GPU_TRAINING.md).
 
-> The corrected MCTS value convention, generic commands, replay window, and candidate/champion loop are documented in [Core Training Workflow](docs/CORE_TRAINING.md). Start new trusted runs in a fresh data directory because older self-play files were generated before the MCTS perspective fix.
+> The process-batched v4.1 workflow, isolated `models/v4_1` / `data/selfplay_v4_1` launch, replay validation, and sequential Arena gate are documented in [Core Training Workflow](docs/CORE_TRAINING.md). The frozen generation-17 measurements and compatibility constraints are in [v4.1 Baseline](docs/V4_1_BASELINE.md).
 
 #### Example 1: Self-Play Training
 
@@ -1185,7 +1185,7 @@ bash deploy_to_azure.sh
 
 > NVIDIA Pascal/P106 GPU 安装与验证说明：[GPU 训练指南](docs/GPU_TRAINING.md)。
 
-> 修正后的 MCTS 价值约定、通用命令、Replay 窗口及候选/冠军训练循环见 [核心训练流程](docs/CORE_TRAINING.md)。旧自对弈文件生成于 MCTS 视角修复之前，建议使用新的数据目录开始可信训练。
+> v4.1 多进程批量推理流程、隔离的 `models/v4_1` / `data/selfplay_v4_1` 启动方式、Replay 验证与顺序 Arena 门禁见 [核心训练流程](docs/CORE_TRAINING.md)。冻结的 generation 17 指标与兼容约束见 [v4.1 基线](docs/V4_1_BASELINE.md)。
 
 #### 示例 1：自对弈训练
 

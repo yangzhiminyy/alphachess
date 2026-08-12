@@ -107,7 +107,12 @@ class TrainingFailureTests(unittest.TestCase):
 
 	def test_self_play_failure_stops_iteration_and_sets_error(self):
 		with tempfile.TemporaryDirectory() as directory:
-			config = train_loop.TrainLoopConfig(data_dir=directory, games_per_batch=1)
+			config = train_loop.TrainLoopConfig(
+				data_dir=directory,
+				games_per_batch=1,
+				network_version="v3",
+				bootstrap_model_path=None,
+			)
 			with patch("xq.train_loop.iter_self_play_games", side_effect=RuntimeError("self-play exploded")):
 				keep_running = train_loop.train_loop_iteration(config)
 			self.assertFalse(keep_running)
@@ -120,8 +125,20 @@ class TrainingFailureTests(unittest.TestCase):
 			save_checkpoint(champion, XQNetV3(), "v3", generation=2)
 			seen = []
 
-			def capture_config(config, n_games, policy_fn=None, workers=1):
+			def capture_config(
+				config,
+				n_games,
+				policy_fn=None,
+				workers=1,
+				*,
+				backend="thread",
+				process_options=None,
+				on_backend=None,
+			):
 				seen.append(config)
+				self.assertEqual(backend, "auto")
+				self.assertIsInstance(process_options, dict)
+				self.assertIsNotNone(on_backend)
 				return iter([{
 					"records": [], "result": 0, "result_cause": "move_limit",
 					"moves": [], "network_version": "v3",
@@ -132,6 +149,8 @@ class TrainingFailureTests(unittest.TestCase):
 				model_path=champion,
 				games_per_batch=1,
 				device="cpu",
+				network_version="v3",
+				bootstrap_model_path=None,
 			)
 			with patch("xq.train_loop.iter_self_play_games", side_effect=capture_config):
 				train_loop.train_loop_iteration(config)
@@ -145,8 +164,20 @@ class TrainingFailureTests(unittest.TestCase):
 		with tempfile.TemporaryDirectory() as directory:
 			seen = []
 
-			def capture_config(config, n_games, policy_fn=None, workers=1):
+			def capture_config(
+				config,
+				n_games,
+				policy_fn=None,
+				workers=1,
+				*,
+				backend="thread",
+				process_options=None,
+				on_backend=None,
+			):
 				seen.append(config)
+				self.assertEqual(backend, "auto")
+				self.assertIsInstance(process_options, dict)
+				self.assertIsNotNone(on_backend)
 				return iter([{
 					"records": [], "result": 0, "result_cause": "move_limit",
 					"moves": [], "network_version": "v3",
@@ -156,6 +187,8 @@ class TrainingFailureTests(unittest.TestCase):
 				data_dir=directory,
 				model_path=os.path.join(directory, "missing.pt"),
 				games_per_batch=1,
+				network_version="v3",
+				bootstrap_model_path=None,
 			)
 			with patch("xq.train_loop.iter_self_play_games", side_effect=capture_config):
 				train_loop.train_loop_iteration(config)

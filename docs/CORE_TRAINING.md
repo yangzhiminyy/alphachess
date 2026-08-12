@@ -1,81 +1,182 @@
-# Corrected AlphaZero Core Workflow
+# AlphaZero Core Training Workflow
 
-This document describes the canonical local workflow after the `repair-alphazero-core` change.
+This document describes the canonical local workflow for the v4.1 training pipeline introduced by the OpenSpec change `stabilize-v4-training-throughput-and-generalization`.
 
-## Value Convention
+## Value and search conventions
 
-All policy-value functions, terminal adapters, and MCTS nodes use the value from the current side-to-move perspective. Moving from a child state to its parent negates the value exactly once. Dirichlet noise is used only at a self-play search root.
+Policy-value functions, terminal adapters, and MCTS nodes use values from the current side-to-move perspective. Backing a value from a child to its parent negates it exactly once.
 
-## Generic One-Shot Workflow
+- Self-play enables root Dirichlet noise and uses the configured temperature schedule.
+- Arena disables root noise, uses `tau=0`, starts from versioned legal openings, and plays each opening with colors swapped.
+- External policy action IDs remain the existing 8,100 `from_square * 90 + to_square` values.
 
-Generate data:
+## Isolated v4.1 paths
 
-```bash
-python scripts/self_play_generic.py --games 10 --sims 100 --out data/new/selfplay.jsonl
+The completed v4 run is a frozen bootstrap and rollback source:
+
+- frozen champion: `models/v4/latest.pt`, generation 17;
+- frozen replay: `data/v4`;
+- new v4.1 champion: `models/v4_1/latest.pt`;
+- new v4.1 replay: `data/selfplay_v4_1`;
+- v4.1 generations: `models/v4_1/generations`;
+- rejected candidates: `models/v4_1/rejected`;
+- Arena history: `models/v4_1/arena_history.jsonl`;
+- run manifest: `models/v4_1/run_manifest.json`.
+
+Do not point `model_path` at `bootstrap_model_path`. A fresh v4.1 run reads generation 17 once as its bootstrap but never overwrites `models/v4` or `data/v4`.
+
+Existing wrapped v4 checkpoints and JSONL replay remain readable because v4.1 retains the `(20, 10, 9)` observation shape and 8,100-action output. v3 and legacy data remain explicit compatibility modes and must use separate directories.
+
+## Start the API
+
+Activation is optional; using the virtual-environment interpreter directly also avoids PowerShell execution-policy problems:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
-Train a generic BatchNorm model:
+If port 8000 is already occupied, stop the old API process before restarting. Restarting is required after changing Python source code.
 
-```bash
-python scripts/train_generic.py --data data/new/selfplay.jsonl --model_out models/generic_latest.pt --epochs 10
+Open the training console at:
+
+```text
+http://127.0.0.1:8000/web/train.html
 ```
 
-Continue self-play with that model:
+## Recommended v4.1 launch
 
-```bash
-python scripts/self_play_generic.py --games 10 --sims 100 --model models/generic_latest.pt --out data/new/selfplay_002.jsonl
+The Web UI contains the same defaults as `TrainLoopBody` and `TrainLoopConfig`. The equivalent PowerShell request is:
+
+```powershell
+$body = @{
+    network_version = "v4"
+    device = "cuda"
+    model_path = "models/v4_1/latest.pt"
+    data_dir = "data/selfplay_v4_1"
+    bootstrap_model_path = "models/v4/latest.pt"
+    generation_dir = "models/v4_1/generations"
+    rejected_dir = "models/v4_1/rejected"
+    arena_history_path = "models/v4_1/arena_history.jsonl"
+    run_manifest_path = "models/v4_1/run_manifest.json"
+
+    games_per_batch = 32
+    sims_per_move = 100
+    max_moves = 150
+    selfplay_workers = 6
+    selfplay_backend = "auto"
+    inference_batch_size = 8
+    inference_wait_ms = 1.0
+    inference_request_timeout_s = 30.0
+    worker_shutdown_timeout_s = 10.0
+
+    train_epochs = 1
+    train_batch_size = 128
+    train_lr = 0.0003
+    train_min_lr = 0.00003
+    train_weight_decay = 0.0001
+    train_warmup_steps = 500
+    train_decay_steps = 20000
+    gradient_clip_norm = 1.0
+    validation_fraction = 0.10
+    validation_seed = 20260812
+    early_stopping_patience = 3
+    early_stopping_min_delta = 0.001
+
+    replay_window_files = 50
+    replay_max_samples = 80000
+    replay_max_positions_per_game = 64
+    decisive_replay_fraction = 0.40
+    repetition_replay_fraction = 0.30
+    move_limit_replay_fraction = 0.15
+    other_draw_replay_fraction = 0.15
+    move_limit_value_weight = 0.05
+    mirror_probability = 0.50
+
+    arena_games = 96
+    arena_sims = 100
+    arena_interval_batches = 4
+    arena_workers = 6
+    arena_seed = 20260812
+    arena_checkpoints = @(16, 32, 96)
+    arena_accept_thresholds = @(0.65, 0.60, 0.55)
+    arena_reject_thresholds = @(0.35, 0.40, 0.55)
+    arena_confidence_z = 1.6448536269514722
+    warmup_generations = 0
+    max_iterations = 100
+} | ConvertTo-Json
+
+Invoke-RestMethod -Method Post `
+    -Uri http://127.0.0.1:8000/api/train/start `
+    -ContentType "application/json" `
+    -Body $body
 ```
 
-The generic trainer accepts both `15 x 90` legacy planes and native `15 x 10 x 9` planes. Policies remain sparse in JSONL and are expanded to 8,100 entries during training.
+Omitting `arena_games` also resolves to the v4 default of 96. Setting it to zero explicitly disables the gate and directly promotes trained candidates; that option is intended only for debugging.
 
-## Iterative API Workflow
+## What one v4.1 cycle does
 
-Fresh `/api/train/start` runs use the versioned `XQNetV3` pipeline by default:
+1. Stable-champion self-play runs in CPU actors. With `selfplay_backend=auto`, process actors are preferred and `thread` remains the explicit fallback.
+2. One parent-owned evaluator loads the CUDA model, batches legal-action requests, and routes results back to actors. Child actors never initialize CUDA.
+3. Completed games enter replay with game identity, source, result, terminal cause, and per-position search targets. Interrupted games do not enter replay.
+4. Replay sampling selects games by decisive, repetition, move-limit, and other-draw strata before capping positions from each game.
+5. Move-limit records retain their policy targets but use the configured low value weight instead of being treated as certain draws. Exact left-right augmentation is applied probabilistically.
+6. The learner trains sparse legal-action targets, keeps whole games out for validation, clips gradients, and records separate policy/value/KL/value-accuracy metrics.
+7. Optimizer, scheduler, global step, source champion, and candidate progress persist across compatible batches.
+8. After the configured candidate interval, Arena evaluates paired fixed openings at cumulative checkpoints. Early thresholds can stop at 16 or 32 games; the final 96-game promotion also requires its one-sided confidence lower bound to exceed 0.50.
 
-- checkpoint: `models/v3/latest.pt`;
-- replay: `data/v3`;
-- observation: 18 planes (15 board/side planes, repetition count, previous-move source, previous-move destination);
-- one shared CUDA model serving queued inference requests from concurrent self-play games.
+Rejected candidates and their evidence are retained under `models/v4_1/rejected`. A promoted candidate is atomically installed as the champion and copied to the generation directory.
 
-The previous pipeline remains available by explicitly setting `network_version: "legacy"`, a legacy model path, and a separate legacy data directory. Never point a v3 run at legacy replay data: the loader rejects missing or incompatible version metadata before optimization.
+## Monitor and stop
 
-Each successful iteration now performs:
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/api/train/status |
+    ConvertTo-Json -Depth 10
 
-1. Self-play with the current champion network; if no champion exists, bootstrap with baseline MCTS. Completed games are appended and flushed immediately.
-2. Load a bounded window of recent JSONL files and newest samples.
-3. Initialize a candidate from the champion and train it without overwriting the champion.
-4. Play a color-balanced candidate-versus-champion arena.
-5. Promote the candidate only if its score reaches `promotion_threshold`.
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/train/stop
+```
 
-Important configuration fields:
+The status payload and Web UI report:
 
-- `use_nn`: defaults to `true`; use the champion after bootstrap.
-- `network_version`: `v3` for new trusted runs, or `legacy` for an explicit rollback.
-- `selfplay_workers`: concurrent games feeding the shared evaluator; start with `8`.
-- `inference_batch_size`: maximum GPU inference batch; start with `8` on a 6 GB P106-100.
-- `inference_wait_ms`: maximum request aggregation delay; start with `2.0` ms.
-- `tau_moves`, `tau_start`, `tau_final`: move-sampling exploration schedule. Temperature is applied once; raw visit counts remain the policy target.
-- `replay_window_files`: maximum recent replay files to load.
-- `replay_max_samples`: maximum newest positions used for training.
-- `arena_games`: evaluation games; set to `0` to promote every trained candidate.
-- `arena_sims`: MCTS simulations per evaluation move.
-- `promotion_threshold`: candidate score required for promotion.
-- `warmup_generations`: number of initial v3 generations promoted without an Arena gate; defaults to `3`.
+- requested/effective self-play backend and active device;
+- batch progress, self-play positions/s, phase durations, and replay preparation time;
+- evaluator request count, batch histogram, average/max batch, queue wait, forward/post-processing time, timeouts, errors, and liveness;
+- raw and sampled replay strata;
+- separate train and validation metrics;
+- learner resume state and candidate batch count;
+- the latest Arena score, sequential decision, and promotion evidence.
 
-The training status also reports phase, generation, current batch progress, result/draw causes, phase durations, positions per second, and evaluator batch metrics.
+A stop request is cooperative. Completed JSONL games remain durable, while interrupted games are excluded. Wait for `running=false` before restarting the API or starting another run.
 
-## Data Compatibility Warning
+## Generic one-shot compatibility workflow
 
-Self-play data generated before the MCTS perspective and temperature fixes can contain inverted or nearly one-hot search targets. It also lacks the v3 history planes. Keep it outside `data/v3`. Raw legacy checkpoints remain loadable only under `network_version: "legacy"`; they are not silently converted into v3 champions.
+The older generic path remains available for experiments:
 
-If the process or computer stops unexpectedly, already completed games remain as complete JSONL lines. Restart with the same v3 paths to reuse those records. A candidate checkpoint never overwrites the champion until promotion uses an atomic replace.
+```powershell
+.\.venv\Scripts\python.exe scripts\self_play_generic.py --games 10 --sims 100 --out data\new\selfplay.jsonl
+.\.venv\Scripts\python.exe scripts\train_generic.py --data data\new\selfplay.jsonl --model_out models\generic_latest.pt --epochs 10
+```
+
+The generic trainer accepts both `15 x 90` legacy planes and native `15 x 10 x 9` planes. It is not replay-compatible with v4/v4.1.
+
+## Independent evaluation and rollback
+
+Evaluate two saved generations outside the training loop:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\arena.py `
+  --engine-a mcts_nn --model-a models\v4_1\generations\generation_0002.pt --sims-a 100 `
+  --engine-b mcts_nn --model-b models\v4_1\generations\generation_0001.pt --sims-b 100 `
+  --games 32 --workers 6 --seed 20260812 --device cuda `
+  --output models\v4_1\independent_arena.json
+```
+
+Before rollback, stop training and compare the target snapshot against the current champion. Resume a rollback in another experiment directory rather than overwriting Arena history or generation snapshots.
 
 ## Verification
 
-Dependency-free algorithm tests:
-
-```bash
-python -m unittest discover -s tests -v
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+openspec validate stabilize-v4-training-throughput-and-generalization --type change --strict
 ```
 
-Tensor and full integration tests additionally require the versions of NumPy and PyTorch listed by the project environment.
+The baseline and compatibility evidence are recorded in [V4_1_BASELINE.md](V4_1_BASELINE.md).

@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 def main() -> int:
 	parser = argparse.ArgumentParser(description="Verify AlphaChess CUDA execution")
 	parser.add_argument("--device", default="cuda", help="Device to verify (default: cuda)")
-	parser.add_argument("--model", default=None, help="Optional wrapped v3 or raw legacy checkpoint")
+	parser.add_argument("--model", default=None, help="Optional wrapped v4/v3 or raw legacy checkpoint")
 	args = parser.parse_args()
 
 	import torch
@@ -31,7 +31,7 @@ def main() -> int:
 	print(f"active_device={device_id}")
 	print(f"device_name={device_name}")
 
-	network_version = "v3"
+	network_version = "v4"
 	if args.model:
 		checkpoint = load_checkpoint(args.model, device)
 		model = checkpoint.model

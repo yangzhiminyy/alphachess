@@ -88,6 +88,27 @@ class SearchReuseTests(unittest.TestCase):
 		self.assertEqual(set(root.edges), set(root.moves))
 		self.assertAlmostEqual(sum(edge.P for edge in root.edges.values()), 1.0)
 
+	def test_zero_probability_legal_moves_remain_in_search_support(self):
+		state = GameState()
+		state.setup_starting_position()
+		legal = state.generate_legal_moves()
+		chosen = move_index(legal[0].from_sq, legal[0].to_sq)
+
+		def sparse_policy(_state, _legal_actions):
+			return {chosen: 1.0}, 0.0
+
+		sparse_policy.accepts_legal_actions = True
+		root = MCTS(dirichlet_frac=0.0).run(
+			state,
+			sparse_policy,
+			num_simulations=0,
+			add_root_noise=False,
+		)
+		expected = {move_index(move.from_sq, move.to_sq) for move in legal}
+		self.assertEqual(set(root.edges), expected)
+		self.assertEqual(root.edges[chosen].P, 1.0)
+		self.assertTrue(all(root.edges[action].P == 0.0 for action in expected - {chosen}))
+
 	def test_selected_child_can_be_reused_as_next_root(self):
 		state = GameState()
 		state.setup_starting_position()
@@ -103,6 +124,13 @@ class SearchReuseTests(unittest.TestCase):
 
 
 class ConcurrentGameTests(unittest.TestCase):
+	def test_selfplay_records_complete_legal_action_support(self):
+		game = self_play_game(SelfPlayConfig(sims=1, max_moves=1, network_version="v4"))
+		self.assertEqual(len(game["records"]), 1)
+		record = game["records"][0]
+		self.assertEqual(set(record["legal_actions"]), {int(action) for action in record["pi"]})
+		self.assertGreater(len(record["legal_actions"]), 1)
+
 	def test_stop_callback_aborts_before_search(self):
 		game = self_play_game(SelfPlayConfig(should_stop=lambda: True))
 		self.assertTrue(game["aborted"])

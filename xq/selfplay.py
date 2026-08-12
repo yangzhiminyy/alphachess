@@ -157,6 +157,7 @@ def self_play_game(config: SelfPlayConfig, policy_fn: Optional[PolicyFn] = None)
 			rec["planes"] = observation_planes(state, effective_network_version)
 		if config.store_pi:
 			rec["pi"] = {str(k): float(v) for k, v in visit_policy.items()}
+			rec["legal_actions"] = sorted(int(action) for action in root.moves)
 		records.append(rec)
 		moves_san.append({"from": move_obj.from_sq, "to": move_obj.to_sq, "move_id": int(move_obj)})
 		state.apply_move(move_obj)
@@ -183,7 +184,7 @@ def self_play_game(config: SelfPlayConfig, policy_fn: Optional[PolicyFn] = None)
 		"result": final,
 		"result_cause": terminal_cause,
 		"network_version": effective_network_version,
-		"observation_version": 3 if effective_network_version == "v3" else 1,
+		"observation_version": 4 if effective_network_version == "v4" else (3 if effective_network_version == "v3" else 1),
 		"aborted": aborted,
 		"records": records,
 	}
@@ -197,10 +198,60 @@ def iter_self_play_games(
 	n_games: int,
 	policy_fn: Optional[PolicyFn] = None,
 	workers: int = 1,
+	*,
+	backend: str = "thread",
+	process_options=None,
+	on_backend: Optional[Callable[[str], None]] = None,
 ) -> Iterable[Dict]:
-	"""Yield completed games, allowing neural requests to batch across workers."""
+	"""Yield completed games using the explicit thread/process backend.
+
+	``auto`` selects spawned actors only when the policy can stay in the parent;
+	startup failures fall back to threads, while failures after work starts remain
+	fatal so a broken process run is never silently duplicated.
+	"""
 	if n_games <= 0:
 		return
+	requested_backend = str(backend or "thread").strip().lower()
+	if requested_backend not in ("thread", "process", "auto"):
+		raise ValueError("self-play backend must be 'thread', 'process', or 'auto'")
+	if requested_backend in ("process", "auto"):
+		from .process_selfplay import (
+			ProcessSelfPlayOptions,
+			ProcessSelfPlayUnavailable,
+			iter_process_self_play_games,
+			process_backend_compatible,
+		)
+
+		use_process = requested_backend == "process" or process_backend_compatible(
+			config, policy_fn, workers
+		)
+		if use_process:
+			options = process_options
+			if options is None:
+				options = ProcessSelfPlayOptions()
+			elif isinstance(options, dict):
+				options = ProcessSelfPlayOptions(**options)
+			if on_backend is not None:
+				on_backend("process")
+			yielded = False
+			try:
+				for game in iter_process_self_play_games(
+					config,
+					n_games,
+					policy_fn=policy_fn,
+					workers=workers,
+					options=options,
+				):
+					yielded = True
+					yield game
+				return
+			except ProcessSelfPlayUnavailable:
+				if requested_backend == "process" or yielded:
+					raise
+		# ``auto`` reaches here only when process startup was unavailable or
+		# the supplied policy is not safe to isolate behind the parent evaluator.
+	if on_backend is not None:
+		on_backend("thread")
 	worker_count = max(1, min(int(workers), n_games))
 	if worker_count == 1:
 		for game_index in range(n_games):
